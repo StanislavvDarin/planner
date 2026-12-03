@@ -9,7 +9,7 @@ const CLIENT_ID = '427778180640-n28krbjd59qgqp5nskod3m0b1urqk5d6.apps.googleuser
 const SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
 const DATA_NAME = 'planner-data.json';
 const MAX_FILE = 100 * 1024 * 1024;
-const APP_VERSION = '1.6';
+const APP_VERSION = '1.7';
 
 /* ---------- Мелкие помощники ---------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -77,6 +77,7 @@ const LINK_ICONS = {
   heart: '<path d="M12 20s-8-4.9-8-11a4.5 4.5 0 0 1 8-2.8A4.5 4.5 0 0 1 20 9c0 6.1-8 11-8 11z"/>'
 };
 const FLAG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 21V4M6 4h11l-2.5 4.5L17 13H6"/></svg>';
+const ALERT = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5v.01"/></svg>';
 const CHECKS = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7l3 3 5-6M4 17l3 3 5-6M15 8h5M15 18h5"/></svg>';
 const CHECK = '<svg viewBox="0 0 24 24"><path d="M5 12l5 5L20 7"/></svg>';
 
@@ -313,7 +314,7 @@ function renderSync() {
 }
 function renderTabs() {
   $('#tabs').innerHTML = TABS.map(([k, l]) =>
-    `<button class="tab ${ui.tab === k ? 'on' : ''}" data-act="tab" data-v="${k}" ${ui.tab === k ? 'aria-current="page"' : ''}><svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[k]}</svg><span>${l}</span></button>`).join('');
+    `<button class="tab ${ui.tab === k ? 'on' : ''}" data-act="tab" data-v="${k}" aria-label="${l}" title="${l}" ${ui.tab === k ? 'aria-current="page"' : ''}><svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[k]}</svg><span>${l}</span></button>`).join('');
 }
 function linkIcon(l) {
   return l.glyph ? `<span class="gl">${esc(l.glyph)}</span>` : `<svg viewBox="0 0 24 24" aria-hidden="true">${LINK_ICONS[l.icon] || LINK_ICONS.link}</svg>`;
@@ -321,7 +322,7 @@ function linkIcon(l) {
 function renderLinks() {
   const ls = live('links').filter(l => !l.hidden).sort((x, y) => (x.n || 0) - (y.n || 0));
   const box = $('#navlinks');
-  box.innerHTML = ls.map(l => `<a class="navlink" ${l.kind === 'file' ? `href="#" data-act="openLocal" data-id="${l.id}"` : `href="${esc(l.url)}" target="_blank" rel="noopener noreferrer"`} style="--c:${esc(l.color || '#4f63ec')}" title="${esc(l.title)}"><i class="lk">${linkIcon(l)}</i><span>${esc(l.title)}</span></a>`).join('');
+  box.innerHTML = ls.map(l => `<a class="navlink" ${l.kind === 'file' ? `href="#" data-act="openLocal" data-id="${l.id}"` : `href="${esc(l.url)}" target="_blank" rel="noopener noreferrer"`} style="--c:${esc(l.color || '#6a55f2')}" title="${esc(l.title)}"><i class="lk">${linkIcon(l)}</i><span>${esc(l.title)}</span></a>`).join('');
   document.documentElement.classList.toggle('has-links', ls.length > 0);
 }
 function render() {
@@ -403,7 +404,7 @@ function heroHtml(cl, now) {
   const k = cur ? `<i class="pulse"></i>Идёт сейчас · ещё ${fmtDur(toMin(c.end) - nm)}` : `Следующая · через ${fmtDur(toMin(c.start) - nm)}`;
   const pr = cur ? Math.round((nm - toMin(c.start)) / (toMin(c.end) - toMin(c.start)) * 100) : 0;
   const after = cur && nxt ? (() => { const ns = subj(nxt.subjectId); return `<div class="hero-n">Дальше в ${esc(nxt.start)} — ${esc(ns ? ns.name : 'пара')}${nxt.room ? ', ' + esc(nxt.room) : ''}</div>`; })() : '';
-  return `<div class="hero" style="--c:${s ? esc(s.color) : '#4f63ec'}" data-act="classMenu" data-id="${c.id}" data-date="${td}">
+  return `<div class="hero" style="--c:${s ? esc(s.color) : '#6a55f2'}" data-act="classMenu" data-id="${c.id}" data-date="${td}">
     <div class="hero-k">${k}</div><div class="hero-t">${esc(name)}</div>
     <div class="hero-m"><span>${CLOCK}${esc(c.start)}–${esc(c.end)}</span><span>${esc(TYPES[c.type] || 'Занятие')}</span>${c.room ? `<span>${PIN}${esc(c.room)}</span>` : ''}</div>
     ${cur ? `<div class="bar"><i style="width:${pr}%"></i></div>` : ''}${after}</div>`;
@@ -414,7 +415,7 @@ function heroTomorrow(cl, tm) {
   const d = ymd(tm), title = `${DAYS[isoDow(tm) - 1]}, ${fmtDate(tm)}`;
   if (!cl.length) return `<div class="hero calm"><div class="hero-k">Завтра · ${esc(title)}</div><div class="hero-t">Пар нет — свободный день</div></div>`;
   const c = cl[0], s = subj(c.subjectId);
-  return `<div class="hero" style="--c:${s ? esc(s.color) : '#4f63ec'}" data-act="classMenu" data-id="${c.id}" data-date="${d}">
+  return `<div class="hero" style="--c:${s ? esc(s.color) : '#6a55f2'}" data-act="classMenu" data-id="${c.id}" data-date="${d}">
     <div class="hero-k">Завтра · первая пара в ${esc(c.start)}</div><div class="hero-t">${esc(s ? s.name : 'Пара')}</div>
     <div class="hero-m"><span>${CLOCK}${esc(c.start)}–${esc(c.end)}</span><span>${esc(TYPES[c.type] || 'Занятие')}</span>${c.room ? `<span>${PIN}${esc(c.room)}</span>` : ''}</div>
     <div class="hero-n">Всего завтра: ${plural(cl.length, 'пара', 'пары', 'пар')} · до ${esc(cl[cl.length - 1].end)}</div></div>`;
@@ -431,21 +432,23 @@ function vToday() {
   const overdueAll = open.filter(t => t.due && t.due < td).length;
   const left = cl.filter(c => toMin(c.end) > nm).length, todOpen = live('tasks').filter(t => t.due === td && !t.done).length;
   const ta = tomorrowAfter(), tm = addDays(now, 1), useTom = !!ta && nm >= toMin(ta) && !!S.settings.start, clT = useTom ? classesOn(tm) : [];
-  return `<div class="head"><div><h1>${DAYS[isoDow(now) - 1]}, ${fmtDate(now)}</h1><div class="sub">${weekBadge(wi)}</div></div>
+  const hr = now.getHours(), greet = hr < 5 ? 'Доброй ночи' : hr < 12 ? 'Доброе утро' : hr < 18 ? 'Добрый день' : 'Добрый вечер';
+  const cnt = n => n ? `<span class="cnt">${n}</span>` : '';
+  return `<div class="head"><div><div class="kicker">${greet}</div><h1>${DAYS[isoDow(now) - 1]}, ${fmtDate(now)}</h1><div class="sub">${weekBadge(wi)}</div></div>
     <div class="actions"><button class="btn primary" data-act="newTask">+ Задача</button></div></div>
     ${onboarding()}
     ${useTom ? heroTomorrow(clT, tm) : heroHtml(cl, now)}
-    <div class="stats"><div class="stat"><b>${useTom ? clT.length : cl.length ? left : 0}</b><span>${useTom ? plural(clT.length, 'пара', 'пары', 'пар').replace(/^\d+ /, '') + ' завтра' : cl.length ? 'пар осталось' : 'пар нет'}</span></div>
-      <div class="stat"><b>${todOpen}</b><span>задач на сегодня</span></div>
-      <div class="stat ${overdueAll ? 'bad' : ''}"><b>${overdueAll}</b><span>просрочено</span></div></div>
+    <div class="stats"><div class="stat s1"><i class="si">${CLOCK}</i><div><b>${useTom ? clT.length : cl.length ? left : 0}</b><span>${useTom ? plural(clT.length, 'пара', 'пары', 'пар').replace(/^\d+ /, '') + ' завтра' : cl.length ? 'пар осталось' : 'пар нет'}</span></div></div>
+      <div class="stat s2"><i class="si">${CHECKS}</i><div><b>${todOpen}</b><span>задач на сегодня</span></div></div>
+      <div class="stat s3 ${overdueAll ? 'bad' : ''}"><i class="si">${ALERT}</i><div><b>${overdueAll}</b><span>просрочено</span></div></div></div>
     <div class="today-grid"><div>
-    ${useTom ? `<div class="card"><h2>Пары завтра · ${esc(DAYS[isoDow(tm) - 1])}, ${esc(fmtDate(tm))}</h2>${clT.length ? clT.map(c => classHtml(c, { date: ymd(tm) })).join('') : '<div class="empty">Завтра пар нет.</div>'}</div>`
-    : `<div class="card"><h2>Пары сегодня</h2>${cl.length ? cl.map(c => classHtml(c, { now: isNow(c), past: toMin(c.end) <= nm, date: td })).join('') : '<div class="empty">Пар нет.</div>'}</div>`}</div><div>
-    ${plan.length ? `<div class="card plan-card"><h2>К выполнению</h2>${plan.map(t => taskHtml(t)).join('')}</div>` : ''}
-    ${overdue.length ? `<div class="card"><h2>Просрочено</h2>${overdue.map(t => taskHtml(t)).join('')}</div>` : ''}
-    <div class="card"><h2>Задачи на сегодня</h2>${tod.length ? tod.map(t => taskHtml(t, false)).join('') : '<div class="empty">На сегодня задач нет.</div>'}</div>
-    ${soon.length ? `<div class="card"><h2>Ближайшие 7 дней</h2>${soon.map(t => taskHtml(t)).join('')}</div>` : ''}
-    ${nodate.length ? `<div class="card"><h2>Без срока</h2>${nodate.slice(0, 6).map(t => taskHtml(t, false)).join('')}${nodate.length > 6 ? `<button type="button" class="btn small more" data-act="allNoDate">Все задачи без срока (${nodate.length})</button>` : ''}</div>` : ''}</div></div>`;
+    ${useTom ? `<div class="card"><h2>Пары завтра · ${esc(DAYS[isoDow(tm) - 1])}, ${esc(fmtDate(tm))}${cnt(clT.length)}</h2>${clT.length ? clT.map(c => classHtml(c, { date: ymd(tm) })).join('') : '<div class="empty">Завтра пар нет.</div>'}</div>`
+    : `<div class="card"><h2>Пары сегодня${cnt(cl.length)}</h2>${cl.length ? cl.map(c => classHtml(c, { now: isNow(c), past: toMin(c.end) <= nm, date: td })).join('') : '<div class="empty">Пар нет.</div>'}</div>`}</div><div>
+    ${plan.length ? `<div class="card plan-card"><h2>К выполнению${cnt(plan.length)}</h2>${plan.map(t => taskHtml(t)).join('')}</div>` : ''}
+    ${overdue.length ? `<div class="card"><h2>Просрочено${cnt(overdue.length)}</h2>${overdue.map(t => taskHtml(t)).join('')}</div>` : ''}
+    <div class="card"><h2>Задачи на сегодня${cnt(tod.filter(t => !t.done).length)}</h2>${tod.length ? tod.map(t => taskHtml(t, false)).join('') : '<div class="empty">На сегодня задач нет.</div>'}</div>
+    ${soon.length ? `<div class="card"><h2>Ближайшие 7 дней${cnt(soon.length)}</h2>${soon.map(t => taskHtml(t)).join('')}</div>` : ''}
+    ${nodate.length ? `<div class="card"><h2>Без срока${cnt(nodate.length)}</h2>${nodate.slice(0, 6).map(t => taskHtml(t, false)).join('')}${nodate.length > 6 ? `<button type="button" class="btn small more" data-act="allNoDate">Все задачи без срока (${nodate.length})</button>` : ''}</div>` : ''}</div></div>`;
 }
 
 function vMonth() {
@@ -593,7 +596,7 @@ function vSettings() {
     <label class="btn" style="margin:0">Загрузить копию<input type="file" accept="application/json,.json" data-change="importData" hidden></label></div>
     <div class="note">В копию входят расписание, задачи и список материалов (сами файлы остаются на Drive).</div></div>
   <div class="card"><h2>Ссылки в меню</h2>
-    ${live('links').length ? live('links').sort((x, y) => (x.n || 0) - (y.n || 0)).map(l => `<div class="item ${l.hidden ? 'dim' : ''}"><i class="lk" style="--c:${esc(l.color || '#4f63ec')}">${linkIcon(l)}</i>
+    ${live('links').length ? live('links').sort((x, y) => (x.n || 0) - (y.n || 0)).map(l => `<div class="item ${l.hidden ? 'dim' : ''}"><i class="lk" style="--c:${esc(l.color || '#6a55f2')}">${linkIcon(l)}</i>
       <div class="body" data-act="editLink" data-id="${l.id}"><div class="t">${esc(l.title)}${l.hidden ? ' <span class="badge">скрыта</span>' : ''}</div><div class="m">${l.kind === 'file' ? 'Файл: ' + esc(l.fileName || '') : esc(l.url.replace(/^https?:\/\//, '').slice(0, 48))}</div></div>
       <button class="ib" data-act="toggleLink" data-id="${l.id}" aria-label="${l.hidden ? 'Показать в меню' : 'Скрыть из меню'}" title="${l.hidden ? 'Показать в меню' : 'Скрыть из меню'}">${l.hidden ? EYE_OFF : EYE}</button>
       <button class="ib" data-act="editLink" data-id="${l.id}" aria-label="Изменить" title="Изменить">${PEN}</button></div>`).join('') : '<div class="empty">Своих значков пока нет.</div>'}
