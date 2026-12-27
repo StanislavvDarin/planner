@@ -9,7 +9,7 @@ const CLIENT_ID = '427778180640-n28krbjd59qgqp5nskod3m0b1urqk5d6.apps.googleuser
 const SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
 const DATA_NAME = 'planner-data.json';
 const MAX_FILE = 100 * 1024 * 1024;
-const APP_VERSION = '1.11';
+const APP_VERSION = '1.12';
 
 /* ---------- Мелкие помощники ---------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -154,6 +154,38 @@ let syncState = 'idle', syncErr = '', syncing = false, syncAgain = false, syncTi
 
 try { const t = JSON.parse(localStorage.getItem(SS_TOKEN) || sessionStorage.getItem(SS_TOKEN)); if (t && t.exp > Date.now() + 60000) { token = t.t; tokenExp = t.exp; } } catch (e) { /* нет токена */ }
 
+/* ---------- Мост к приложению Android ----------
+   В приложении window.PlanerApp даёт токен Google через саму систему (без окон, если доступ уже разрешён),
+   сохраняет и открывает файлы. На сайте моста нет, и всё идёт обычным путём. */
+const APP = window.PlanerApp || null;
+const appWait = new Map(); let appSeq = 0;
+window.planerApp = {
+  done(id, ok, val) { const w = appWait.get(id); if (!w) return; appWait.delete(id); if (ok) w.res(val); else w.rej(new Error(val || 'auth')); },
+  /* системная кнопка «Назад»: закрыть картинку, окно, вернуться на «Сегодня» */
+  back() {
+    if (closeLight()) return true;
+    if ($('#modal-root').firstChild) { closeModal(); return true; }
+    if (ui.tab !== 'today') { ui.tab = 'today'; lsSet('planner.tab', 'today'); window.scrollTo(0, 0); render(); return true; }
+    return false;
+  }
+};
+const appCall = fn => new Promise((res, rej) => { const id = ++appSeq; appWait.set(id, { res, rej }); fn(id); });
+async function appFile(blob, name, how) {
+  const key = String(++appSeq), size = 393216;        // кратно 3: куски base64 можно склеивать
+  APP.fileBegin(key);
+  for (let i = 0; i < blob.size; i += size) {
+    const part = await new Promise((r, j) => { const f = new FileReader(); f.onload = () => r(f.result.slice(f.result.indexOf(',') + 1)); f.onerror = () => j(f.error); f.readAsDataURL(blob.slice(i, i + size)); });
+    APP.fileChunk(key, part);
+  }
+  APP.fileEnd(key, name || 'Файл', (blob.type || 'application/octet-stream').split(';')[0], how);
+}
+/* Скачать готовый файл: в браузере — обычная загрузка, в приложении — системное окно «Сохранить» */
+function saveBlob(blob, name) {
+  if (APP) return appFile(blob, name, 'save');
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+
 function loadGis() {
   return new Promise((res, rej) => {
     if (window.google && google.accounts && google.accounts.oauth2) return res();
@@ -163,9 +195,18 @@ function loadGis() {
     document.head.appendChild(s);
   });
 }
-function getToken() {
+/* ask — можно показать окно выбора аккаунта (только в приложении; в браузере окно решает сам Google) */
+function getToken(ask) {
   if (token && Date.now() < tokenExp - 60000) return Promise.resolve(token);
-  if (tokenPromise) return tokenPromise;
+  if (tokenPromise) return ask && APP ? tokenPromise.catch(() => getToken(true)) : tokenPromise;
+  if (APP) {
+    tokenPromise = appCall(id => APP.token(id, !!ask)).then(t => {
+      token = t; tokenExp = Date.now() + 10 * 60000;    // срок знает система: чаще спрашиваем, она отдаёт свежий
+      if (!meta.signedIn) { meta.signedIn = true; saveMeta(); }
+      return t;
+    }).finally(() => { tokenPromise = null; });
+    return tokenPromise;
+  }
   tokenPromise = (async () => {
     try {
       await loadGis();
@@ -189,8 +230,10 @@ function getToken() {
 }
 async function gfetch(url, opts = {}) {
   if (!meta.signedIn) throw new Error('auth');
-  const t = await getToken();
-  const r = await fetch(url, { ...opts, headers: { ...(opts.headers || {}), Authorization: 'Bearer ' + t } });
+  let t = await getToken();
+  const go = () => fetch(url, { ...opts, headers: { ...(opts.headers || {}), Authorization: 'Bearer ' + t } });
+  let r = await go();
+  if (r.status === 401 && APP) { await appCall(id => APP.dropToken(id, t)); token = null; tokenExp = 0; t = await getToken(); r = await go(); }
   if (r.status === 401) { token = null; tokenExp = 0; try { localStorage.removeItem(SS_TOKEN); } catch (e) { /* ок */ } throw new Error('auth'); }
   if (!r.ok) throw new Error('Drive ' + r.status);
   return r;
@@ -200,7 +243,7 @@ function errText(e) {
   if (m === 'auth' || /popup|access_denied|user_logged_out|interaction/i.test(m)) return 'Нужно войти в Google: нажмите «Синхронизировать» в настройках';
   if (m === 'Drive 404') return 'Файл не найден на Google Drive';
   if (m === 'Drive 403') return 'Google Drive отказал в доступе (проверьте разрешения)';
-  if (/Failed to fetch|NetworkError|Load failed/i.test(m)) return 'Нет соединения с интернетом';
+  if (/Failed to fetch|NetworkError|Load failed|^net$/i.test(m)) return 'Нет соединения с интернетом';
   return m;
 }
 async function multipart(metaObj, blob, mime) {
@@ -282,14 +325,16 @@ async function openFile(fid) {
   const f = byId('files', fid);
   if (!f) return toast('Файл не найден');
   const preview = /^(image\/|application\/pdf|text\/)/.test(f.mime || '');
-  const w = preview ? window.open('', '_blank') : null;
+  const w = preview && !APP ? window.open('', '_blank') : null;
   try {
     toast('Загрузка файла…');
     if (!meta.signedIn) throw new Error('auth');
     const blob = await (await gfetch(`https://www.googleapis.com/drive/v3/files/${f.driveId}?alt=media`)).blob();
     let type = f.mime || blob.type || 'application/octet-stream';
     if (/^text\//.test(type) && !/charset/i.test(type)) type += '; charset=utf-8';
+    if (APP && !/^image\//.test(type)) return await appFile(new Blob([blob], { type }), f.name, 'open');
     const url = URL.createObjectURL(new Blob([blob], { type }));
+    if (APP) return lightbox(url);
     if (w) w.location.href = url;
     else { const a = document.createElement('a'); a.href = url; a.download = f.name; document.body.appendChild(a); a.click(); a.remove(); }
     setTimeout(() => URL.revokeObjectURL(url), 120000);
@@ -634,7 +679,7 @@ function tex(text) {
 
 /* ---------- Картинки: файл лежит на Google Drive, копия — в браузере, чтобы открывалась сразу и без сети ---------- */
 const imgUrls = new Map(), imgBusy = new Set();
-const tokenOk = () => meta.signedIn && !!token && Date.now() < tokenExp - 60000;
+const tokenOk = () => meta.signedIn && (!!APP || (!!token && Date.now() < tokenExp - 60000));
 async function imgLoad(fid, ask) {
   if (imgUrls.has(fid)) return imgUrls.get(fid);
   const f = byId('files', fid); if (!f) return null;
@@ -874,7 +919,7 @@ function vSettings() {
       <button class="ib" data-act="editLink" data-id="${l.id}" aria-label="Изменить" title="Изменить">${PEN}</button></div>`).join('') : '<div class="empty">Своих значков пока нет.</div>'}
     <div class="btnrow"><button class="btn" data-act="newLink">+ Добавить ссылку</button></div>
     <div class="note">Значок появится в главном меню и будет открывать ссылку в новой вкладке. Можно добавить и файл с устройства (например, PDF с расписанием): он хранится только в этом браузере и на других устройствах не появится.</div></div>
-  <div class="card"><h2>О приложении</h2><div class="kv"><span>Версия</span><span>${APP_VERSION}</span></div>
+  <div class="card"><h2>О приложении</h2><div class="kv"><span>Версия</span><span>${APP_VERSION}${APP ? ' · приложение ' + esc(APP.version()) : ''}</span></div>
     <div class="note"><a href="privacy.html" style="color:var(--brand)">Политика конфиденциальности</a></div></div>`;
 }
 
@@ -1219,10 +1264,8 @@ function sessionIO() {
       const w = fd.get('what'), btn = $('button.primary', f); btn.textContent = 'Готовлю файл…';
       try {
         const { out, miss } = await sessionFile(w === 'all' ? list.map(x => x.id) : [w], !!fd.get('pics'), !!fd.get('prog'));
-        const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(out)], { type: 'application/json' }));
-        a.download = `Сессия ${w === 'all' ? '' : examName(byId('exams', w)).replace(/[\\/:*?"<>|]/g, '') + ' '}${ymd(new Date())}.json`;
-        document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-        closeModal(); toast(miss ? `Файл сохранён, но без картинок: ${miss}. Войдите в Google и повторите` : 'Файл сохранён');
+        await saveBlob(new Blob([JSON.stringify(out)], { type: 'application/json' }), `Сессия ${w === 'all' ? '' : examName(byId('exams', w)).replace(/[\\/:*?"<>|]/g, '') + ' '}${ymd(new Date())}.json`);
+        closeModal(); toast(miss ? `Файл сохранён, но без картинок: ${miss}. Войдите в Google и повторите` : APP ? 'Файл готов' : 'Файл сохранён');
       } finally { btn.textContent = 'Сохранить файл'; }
     });
   async function take(file) {
@@ -1397,10 +1440,11 @@ const A = {
   async openLocal(el, e) {
     e.preventDefault();
     const l = byId('links', el.dataset.id); if (!l) return;
-    const w = window.open('about:blank', '_blank');
+    const w = APP ? null : window.open('about:blank', '_blank');
     try {
       const rec = await idb.get(l.fileKey);
       if (!rec) { if (w) w.close(); toast('Этого файла нет на этом устройстве — выберите его заново'); linkModal(l.id); return; }
+      if (APP) return await appFile(new Blob([rec.blob], { type: rec.type }), rec.name || l.fileName, 'open');
       const url = URL.createObjectURL(new Blob([rec.blob], { type: rec.type }));
       if (w) w.location.href = url; else window.location.href = url;
       setTimeout(() => URL.revokeObjectURL(url), 120000);
@@ -1420,7 +1464,7 @@ const A = {
   editLib(el) { libModal(el.dataset.id); },
   openLib(el) {
     const x = byId('library', el.dataset.id); if (!x) return;
-    if (x.kind === 'link') window.open(x.url, '_blank', 'noopener'); else openFile(x.fileId);
+    if (x.kind === 'link') { if (APP) APP.openUrl(x.url); else window.open(x.url, '_blank', 'noopener'); } else openFile(x.fileId);
   },
   delLib(el) {
     if (!confirm('Удалить материал (и файл с Google Drive)?')) return;
@@ -1446,11 +1490,12 @@ const A = {
     tomb('subjects', id); persist(); meta.dirty = true; saveMeta(); subjectsModal.form.refresh(); scheduleSync();
   },
   async signIn() {
-    try { await getToken(); syncNow(); render(); } catch (e) { toast(errText(e)); }
+    try { await getToken(true); syncNow(); render(); } catch (e) { toast(errText(e)); }
   },
-  syncNow() { syncNow(); },
+  async syncNow() { if (APP) { try { await getToken(true); } catch (e) { syncState = 'err'; syncErr = errText(e); renderSync(); return; } } syncNow(); },
   signOut() {
     if (!confirm('Выйти из Google? Данные останутся на этом устройстве и на вашем Drive.')) return;
+    if (APP) APP.signOut();
     try { if (token && window.google) google.accounts.oauth2.revoke(token, () => {}); } catch (e) { /* ок */ }
     token = null; tokenExp = 0; meta.signedIn = false; saveMeta();
     try { localStorage.removeItem(SS_TOKEN); sessionStorage.removeItem(SS_TOKEN); } catch (e) { /* ок */ }
@@ -1458,8 +1503,7 @@ const A = {
   },
   exportData() {
     const blob = new Blob([JSON.stringify(S, null, 2)], { type: 'application/json' });
-    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `planner-${ymd(new Date())}.json`;
-    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    saveBlob(blob, `planner-${ymd(new Date())}.json`);
   },
   overlay(el, e) { if (e.target === el) closeModal(); },
   closeModal
@@ -1584,15 +1628,16 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.target.classList && e.target.classList.contains('subt')) { e.preventDefault(); if (e.target.value.trim()) A.addSub(); }
 });
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && meta.signedIn && token && Date.now() - (meta.lastSync || 0) > 30000) syncNow();
+  if (document.visibilityState === 'hidden' && meta.signedIn && meta.dirty && (APP || (token && Date.now() < tokenExp - 60000))) { clearTimeout(syncTimer); syncNow(); }   // ушли сразу после правки — отправляем, не дожидаясь паузы
+  if (document.visibilityState === 'visible' && meta.signedIn && (token || APP) && Date.now() - (meta.lastSync || 0) > 30000) syncNow();
 });
-window.addEventListener('online', () => { if (meta.signedIn && meta.dirty) scheduleSync(); });
+window.addEventListener('online', () => { if (meta.signedIn && (meta.dirty || tokenOk())) scheduleSync(); });
 /* Токен Google живёт около часа. Если вход уже выполнялся, обновляем его при первом же касании
    после истечения: браузер разрешает всплывающее окно Google только после действия пользователя,
    а если сессия Google активна, окно закрывается само, без вопросов. */
 let authTry = 0;
 document.addEventListener('pointerup', () => {
-  if (!meta.signedIn || tokenPromise || (token && Date.now() < tokenExp - 60000) || Date.now() - authTry < 30000) return;
+  if (APP || !meta.signedIn || tokenPromise || (token && Date.now() < tokenExp - 60000) || Date.now() - authTry < 30000) return;
   authTry = Date.now();
   getToken().then(syncNow).catch(() => { syncState = 'err'; syncErr = 'Нужен вход: нажмите «Синхронизировать»'; renderSync(); });
 });
@@ -1604,7 +1649,7 @@ setInterval(() => {
 
 /* ---------- Запуск ---------- */
 render();
-if (meta.signedIn && token) syncNow();
-if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+if (meta.signedIn && (token || APP)) syncNow();
+if (!APP && 'serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }
