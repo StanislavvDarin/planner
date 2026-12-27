@@ -542,13 +542,14 @@ h2.sec{font-size:18px;letter-spacing:-.3px;color:var(--text);font-weight:700;mar
 
 /* телефон: подписи у всех вкладок помещаются только на широких экранах,
    на обычных — подпись только у открытой вкладки */
-@media (max-width:440px){
+@media (max-width:540px){
   .tab span{display:none}
   .tab.on span{display:block;font-size:10px;letter-spacing:-.1px}
   .tab{justify-content:center;min-height:50px}
   .tab svg{padding:5px 12px}
 }
-@media (max-width:440px) and (min-width:0){.tab.on{flex-grow:1.6}}
+@media (max-width:540px){.tab.on{flex-grow:1.6}}
+@media (max-width:400px){.tab svg{padding:5px 8px}}
 
 /* телефон: компактные счётчики */
 @media (max-width:560px){
@@ -562,3 +563,46 @@ h2.sec{font-size:18px;letter-spacing:-.3px;color:var(--text);font-weight:700;mar
 .cal-t{border-left:0;background:linear-gradient(90deg,var(--c) 0 3px,color-mix(in srgb,var(--c) 18%,var(--card)) 3px)}
 .cal-t.once{border:1px dashed var(--c);background:linear-gradient(90deg,var(--c) 0 3px,transparent 3px)}
 @media (prefers-color-scheme:dark){.cal-t:not(.once){background:linear-gradient(90deg,var(--c) 0 3px,color-mix(in srgb,var(--c) 26%,var(--card)) 3px)}}
+
+/* ---------- сессия ---------- */
+.hero.exam{cursor:default}
+.hero.exam:active{transform:none}
+.hero.exam .hero-t{padding-right:44px}
+.hero-e{position:absolute;z-index:1;top:14px;right:14px;color:#fff;background:rgba(255,255,255,.17)}
+.hero-e:hover{color:#fff;background:rgba(255,255,255,.3)}
+.exsel{display:grid;grid-template-columns:repeat(auto-fill,minmax(215px,1fr));gap:10px;margin-bottom:16px}
+.exc{min-width:0;display:flex;flex-direction:column;align-items:stretch;text-align:left;padding:12px 14px;border:1px solid var(--line2);border-radius:18px;background:var(--card);box-shadow:var(--shadow-sm);transition:border-color .15s,box-shadow .15s}
+.exc:hover{border-color:color-mix(in srgb,var(--c) 50%,transparent)}
+.exc.on{border-color:var(--c);box-shadow:0 0 0 3px color-mix(in srgb,var(--c) 18%,transparent)}
+.exc.gone{opacity:.6}
+.exc b{display:block;font-size:15px;font-weight:600;letter-spacing:-.1px;line-height:1.25;overflow-wrap:anywhere}
+.exc span{display:block;margin:3px 0 10px;font-size:12.5px;color:var(--muted)}
+.exc i{display:block;height:5px;margin-top:auto;border-radius:99px;background:var(--card3);overflow:hidden}
+.exc u{display:block;height:100%;border-radius:inherit;background:var(--c)}
+@media (max-width:560px){.exsel{display:flex;overflow-x:auto;margin:0 calc(-1 * var(--gut)) 12px;padding:4px var(--gut) 6px;scrollbar-width:none;scroll-padding:0 var(--gut)}
+  .exsel::-webkit-scrollbar{display:none}.exc{flex:0 0 215px}}
+.q .t{font-weight:500;font-size:15px;line-height:1.4}
+.q .m{margin-top:3px;font-size:12.5px}
+.qn{color:var(--muted);font-weight:600;font-variant-numeric:tabular-nums}
+.qf{display:flex;margin-bottom:8px}
+.qf .segb{padding:8px 6px;font-size:13.5px}
+.pday{border-top:1px solid var(--line2)}
+h2+.pday{border-top:0}
+.pd-r{display:flex;align-items:center;gap:8px;padding:4px 0}
+.pd-b{flex:1;min-width:0;display:flex;align-items:center;gap:12px;padding:7px 6px 7px 0;border:0;border-radius:13px;background:none;text-align:left}
+.pd-d{flex:none;width:44px;padding:6px 0 5px;border-radius:13px;background:var(--card2);text-align:center;line-height:1.1}
+.pd-d b{display:block;font-size:16px;font-weight:700;font-variant-numeric:tabular-nums}
+.pd-d small{font-size:11px;color:var(--muted)}
+.pd-t{flex:1;min-width:0}
+.pd-t b{display:block;font-size:14.5px;font-weight:600}
+.pd-t small{display:block;margin-top:2px;font-size:12.5px;color:var(--muted);overflow-wrap:anywhere}
+.pd-b em{font-style:normal}
+.pd-b:hover .pd-d{background:var(--brand-soft)}
+.pday.is-today .pd-d{background:var(--grad);color:#fff}
+.pday.is-today .pd-d small{color:#fff}
+.pday.off .pd-t b,.pday.off .pd-d b{color:var(--muted)}
+.pd-r .btn{flex:none;box-shadow:none;font-weight:500;color:var(--muted)}
+.pd-l{padding:0 0 8px 6px}
+.pd-more{margin-bottom:8px}
+#qText{min-height:220px}
+@media (max-width:420px){.pd-b{gap:10px}.pd-b em{display:none}.pd-r .btn{padding:0 10px;font-size:12.5px}}
