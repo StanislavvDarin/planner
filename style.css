@@ -570,7 +570,8 @@ h2.sec{font-size:18px;letter-spacing:-.3px;color:var(--text);font-weight:700;mar
 .hero.exam .hero-t{padding-right:44px}
 .hero-e{position:absolute;z-index:1;top:14px;right:14px;color:#fff;background:rgba(255,255,255,.17)}
 .hero-e:hover{color:#fff;background:rgba(255,255,255,.3)}
-.exsel{display:grid;grid-template-columns:repeat(auto-fill,minmax(215px,1fr));gap:10px;margin-bottom:16px}
+.exsel{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:16px}
+.exc{flex:1 1 215px;max-width:320px}
 .exc{min-width:0;display:flex;flex-direction:column;align-items:stretch;text-align:left;padding:12px 14px;border:1px solid var(--line2);border-radius:18px;background:var(--card);box-shadow:var(--shadow-sm);transition:border-color .15s,box-shadow .15s}
 .exc:hover{border-color:color-mix(in srgb,var(--c) 50%,transparent)}
 .exc.on{border-color:var(--c);box-shadow:0 0 0 3px color-mix(in srgb,var(--c) 18%,transparent)}
@@ -579,7 +580,7 @@ h2.sec{font-size:18px;letter-spacing:-.3px;color:var(--text);font-weight:700;mar
 .exc span{display:block;margin:3px 0 10px;font-size:12.5px;color:var(--muted)}
 .exc i{display:block;height:5px;margin-top:auto;border-radius:99px;background:var(--card3);overflow:hidden}
 .exc u{display:block;height:100%;border-radius:inherit;background:var(--c)}
-@media (max-width:560px){.exsel{display:flex;overflow-x:auto;margin:0 calc(-1 * var(--gut)) 12px;padding:4px var(--gut) 6px;scrollbar-width:none;scroll-padding:0 var(--gut)}
+@media (max-width:560px){.exsel{flex-wrap:nowrap;overflow-x:auto;margin:0 calc(-1 * var(--gut)) 12px;padding:4px var(--gut) 6px;scrollbar-width:none;scroll-padding:0 var(--gut)}
   .exsel::-webkit-scrollbar{display:none}.exc{flex:0 0 215px}}
 .q .t{font-weight:500;font-size:15px;line-height:1.4}
 .q .m{margin-top:3px;font-size:12.5px}
@@ -606,3 +607,54 @@ h2+.pday{border-top:0}
 .pd-more{margin-bottom:8px}
 #qText{min-height:220px}
 @media (max-width:420px){.pd-b{gap:10px}.pd-b em{display:none}.pd-r .btn{padding:0 10px;font-size:12.5px}}
+
+/* вопросы и задачи: переключатель, формулы, картинки */
+.qhead{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+.qhead .qf{flex:1;margin:0}
+.qhead .btn{flex:none}
+.qflt{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px}
+.qflt .chip{padding:6px 12px;font-size:13px;box-shadow:none}
+.q .t{white-space:pre-line}
+.katex{white-space:normal;font-size:1.12em}
+.katex-display{overflow-x:auto;overflow-y:hidden;margin:.45em 0;padding:2px 0;text-align:left;scrollbar-width:thin}
+.katex-display>.katex{text-align:left;font-size:1.15em}
+.qlive{margin:-4px 0 16px;padding:12px 14px;border-radius:var(--r-sm);background:var(--brand-soft);color:var(--text);font-size:15px;line-height:1.45;white-space:pre-line;overflow-x:auto}
+.qcut{margin-top:4px;max-height:3.2em;overflow:hidden}
+.qimgs{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.qimg{position:relative;display:block;width:min(100%,var(--w,320px));max-width:420px;min-height:44px;padding:0;border:1px solid var(--line);border-radius:14px;background:var(--card2);overflow:hidden;cursor:zoom-in}
+.qimg img{display:block;width:100%;height:auto;background:#fff}
+.qimg.wait::after{content:"Нажмите, чтобы загрузить картинку";position:absolute;inset:0;display:grid;place-items:center;padding:6px;text-align:center;font-size:12.5px;line-height:1.3;color:var(--muted)}
+.q.done .qimg{opacity:.55}
+.thumbs{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:10px}
+.thumbs:empty{display:none}
+.th{position:relative;width:112px}
+.th .qimgs{margin:0}
+.th .qimg{width:112px;height:112px;aspect-ratio:auto!important}
+.th .qimg img{width:100%;height:100%;object-fit:cover}
+.sheet .th .x{position:absolute;top:5px;right:5px;width:28px;height:28px;font-size:18px;background:rgba(15,15,30,.72);color:#fff}
+#light{position:fixed;inset:0;z-index:90;background:rgba(8,8,18,.93);animation:fade .15s}
+#light .lb{position:absolute;inset:0;overflow:auto;display:flex;padding:16px;overscroll-behavior:contain}
+#light img{margin:auto;max-width:100%;max-height:100%;background:#fff;border-radius:8px;cursor:zoom-in}
+#light.zoom img{max-width:none;max-height:none;width:max(200%,1200px);cursor:zoom-out}
+#light .x{position:absolute;top:calc(12px + env(safe-area-inset-top));right:14px;width:44px;height:44px;border:0;border-radius:50%;background:rgba(255,255,255,.18);color:#fff;font-size:26px;line-height:1}
+
+/* «Все предметы»: маленькая кнопка и план по предметам */
+.exc.exall{flex:none;--c:var(--brand);justify-content:center;padding:12px 16px}
+.xs+.xs{margin-top:6px;padding-top:12px;border-top:1px solid var(--line)}
+.xs-h{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 10px;width:100%;padding:5px 0 5px 14px;border:0;background:none;text-align:left;position:relative}
+.xs-h::before{content:"";position:absolute;left:0;top:7px;bottom:7px;width:4px;border-radius:99px;background:var(--c)}
+.xs-h b{font-size:15.5px;font-weight:700;letter-spacing:-.2px;overflow-wrap:anywhere}
+.xs-h:hover b{text-decoration:underline;text-underline-offset:3px}
+.xs-h span{font-size:13px;color:var(--muted)}
+.xs .empty{padding:6px 0 8px}
+
+/* кнопки в шапке «Сессии»: на телефоне — вверху, у «Импорта» только значок */
+@media (max-width:859px){
+  .head .actions .wide{display:none}
+  .head.ses{flex-wrap:wrap;align-items:center;gap:6px 12px}
+  .head.ses>div:first-child{display:contents}
+  .head.ses h1{flex:1;min-width:0}
+  .head.ses .sub{order:3;flex:0 0 100%;margin:0}
+  .head.ses .sub:empty{display:none}
+}
+#ioPrev .item:last-of-type{margin-bottom:12px}

@@ -9,7 +9,7 @@ const CLIENT_ID = '427778180640-n28krbjd59qgqp5nskod3m0b1urqk5d6.apps.googleuser
 const SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
 const DATA_NAME = 'planner-data.json';
 const MAX_FILE = 100 * 1024 * 1024;
-const APP_VERSION = '1.8';
+const APP_VERSION = '1.11';
 
 /* ---------- Мелкие помощники ---------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -136,7 +136,7 @@ function classesOn(date) {
 const ui = {
   tab: lsGet('planner.tab') || 'today', wo: 0, mo: 0, md: null, tf: 'open', lq: '', ls: '',
   /* в расписании сразу показываем недели той же чётности, что и текущая */
-  ex: lsGet('planner.exam') || null, qf: 'all', pday: null, ppast: false,
+  ex: lsGet('planner.exam') || null, qk: 'q', qf: 'all', pday: null, ppast: false,
   sp: (() => { const w = weekInfo(new Date()); return w && !w.before && !w.odd ? 'even' : 'odd'; })()
 };
 if (!TABS.some(t => t[0] === ui.tab)) ui.tab = 'today';
@@ -242,7 +242,7 @@ async function syncNow() {
     persist();
     syncState = 'ok'; syncErr = '';
     await purgeDeletedFiles();
-    if (pull) render();
+    if (pull) render(); else if (ui.tab === 'session') hydrateImgs();
   } catch (e) {
     syncState = 'err'; syncErr = errText(e);
   } finally {
@@ -336,6 +336,7 @@ function render() {
   renderTabs(); renderLinks();
   const views = { today: vToday, week: vWeek, calendar: vMonth, schedule: vSchedule, tasks: vTasks, library: vLibrary, session: vSession, settings: vSettings };
   $('#view').innerHTML = views[ui.tab]();
+  if (ui.tab === 'session') hydrateImgs();
   renderSync();
 }
 
@@ -579,12 +580,142 @@ function vLibrary() {
     <div id="lib-list">${libList()}</div>`;
 }
 
+/* ---------- Формулы LaTeX (KaTeX лежит рядом, подгружается только когда встретилась формула) ---------- */
+let katexLoad = null;
+function loadKatex() {
+  return katexLoad || (katexLoad = new Promise((res, rej) => {
+    const c = document.createElement('link'); c.rel = 'stylesheet'; c.href = 'katex.css?v=1'; document.head.appendChild(c);
+    const j = document.createElement('script'); j.src = 'katex.js?v=1'; j.onload = res; j.onerror = rej; document.head.appendChild(j);
+  }).then(() => { texCache.clear(); render(); C.qPreview(); C.qLive(); }).catch(() => { katexLoad = null; }));
+}
+const texCache = new Map();
+/* $$…$$, \[…\], \(…\), $…$, а также окружения \begin…\end без знаков доллара */
+const TEX = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|(\\begin\{([a-zA-Z]+\*?)\}[\s\S]+?\\end\{\5\})|(?<!\\)\$((?:\\.|[^$\\\n])+?)\$/g;
+/* Формула без знаков доллара: кусок строки без русских букв, в котором есть команда вроде \frac.
+   Внутри фигурных скобок русские буквы разрешены: F_{тр}. */
+function bareTex(p) {
+  const out = []; let i = 0;
+  while (i < p.length) {
+    let j = i, dep = 0, safe = i;
+    for (; j < p.length && p[j] !== '\n'; j++) {
+      const c = p[j];
+      if (c === '{') dep++; else if (c === '}' && dep) dep--; else if (!dep && /[\u0400-\u04ff]/.test(c)) break;
+      if (!dep) safe = j + 1;
+    }
+    if (dep) j = Math.max(safe, i);
+    const run = p.slice(i, j);
+    if (/\\[a-zA-Z]/.test(run)) {
+      const l = run.match(/^(?:[\s,.;:?—–]|-\s)*/)[0], rest = run.slice(l.length), src = rest.trimEnd().replace(/(?<!\\right)[,.;:?—–]+$/, '').trimEnd();
+      if (src) out.push([i + l.length, i + l.length + src.length]);
+    }
+    i = j > i ? j : i + 1;
+  }
+  return out;
+}
+const hasTex = t => /\\[a-zA-Z([]|\$[^$]+\$/.test(t || '');
+function tex(text) {
+  const t = String(text ?? '');
+  if (!hasTex(t)) return esc(t);
+  if (!window.katex) { loadKatex(); return esc(t); }
+  const old = texCache.get(t); if (old) return old;
+  const math = (src, block, raw) => { try { return katex.renderToString(src.trim(), { displayMode: block, throwOnError: true, strict: 'ignore', trust: false }); } catch (e) { return esc(raw); } };
+  const plain = p => {
+    let out = '', i = 0;
+    for (const [f, e] of bareTex(p)) { out += esc(p.slice(i, f)) + math(p.slice(f, e), false, p.slice(f, e)); i = e; }
+    return out + esc(p.slice(i));
+  };
+  let out = '', i = 0;
+  for (const m of t.matchAll(TEX)) {
+    const block = m[1] ?? m[2] ?? m[4];
+    out += plain(t.slice(i, m.index)) + math(block ?? m[3] ?? m[6], block !== undefined, m[0]); i = m.index + m[0].length;
+  }
+  out += plain(t.slice(i)); texCache.set(t, out); return out;
+}
+
+/* ---------- Картинки: файл лежит на Google Drive, копия — в браузере, чтобы открывалась сразу и без сети ---------- */
+const imgUrls = new Map(), imgBusy = new Set();
+const tokenOk = () => meta.signedIn && !!token && Date.now() < tokenExp - 60000;
+async function imgLoad(fid, ask) {
+  if (imgUrls.has(fid)) return imgUrls.get(fid);
+  const f = byId('files', fid); if (!f) return null;
+  const rec = await idb.get('img:' + fid).catch(() => null);
+  let blob = rec && rec.blob;
+  if (!blob) {
+    if (!ask && !tokenOk()) return null;           // без касания окно входа Google не открыть
+    blob = await (await gfetch(`https://www.googleapis.com/drive/v3/files/${f.driveId}?alt=media`)).blob();
+    blob = new Blob([blob], { type: f.mime || 'image/jpeg' });
+    idb.put('img:' + fid, { blob }).catch(() => {});
+  }
+  const url = URL.createObjectURL(blob); imgUrls.set(fid, url); return url;
+}
+/* Подставляет картинки в уже нарисованные рамки */
+function hydrateImgs(root = document) {
+  $$('.qimg[data-id]:not(.ok)', root).forEach(async b => {
+    const fid = b.dataset.id; if (imgBusy.has(fid)) return;
+    imgBusy.add(fid);
+    let u = null; try { u = await imgLoad(fid); } catch (e) { /* покажем подсказку */ }
+    imgBusy.delete(fid);
+    $$(`.qimg[data-id="${fid}"]`).forEach(x => u ? setImg(x, u) : x.classList.add('wait'));
+  });
+}
+function setImg(b, u) { b.classList.remove('wait'); b.classList.add('ok'); b.innerHTML = `<img src="${u}" alt="Картинка к заданию">`; }
+const imgsHtml = q => {
+  const fs = (q.files || []).map(id => byId('files', id)).filter(Boolean);
+  return fs.length ? `<div class="qimgs">${fs.map(f => { const u = imgUrls.get(f.id);
+    return `<button type="button" class="qimg ${u ? 'ok' : ''}" data-act="viewImg" data-id="${f.id}" style="${f.w ? `aspect-ratio:${+f.w}/${+f.h};--w:${+f.w}px` : ''}" aria-label="Открыть картинку">${u ? `<img src="${u}" alt="Картинка к заданию">` : ''}</button>`; }).join('')}</div>` : '';
+};
+/* Большие фотографии ужимаем: быстрее грузятся, текст остаётся читаемым */
+async function prepImg(file) {
+  let bm; try { bm = await createImageBitmap(file); } catch (e) { throw new Error(`«${file.name}» не открывается как картинка. Подойдут JPG, PNG, WebP`); }
+  const k = Math.min(1, 2200 / Math.max(bm.width, bm.height)); let w = bm.width, h = bm.height, out = file;
+  if (k < 1 || file.size > 1.5 * 1048576) {
+    const c = document.createElement('canvas'); c.width = Math.round(w * k); c.height = Math.round(h * k);
+    const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(bm, 0, 0, c.width, c.height);
+    const b = await new Promise(r => c.toBlob(r, 'image/jpeg', .88));
+    if (b && b.size < file.size) { out = new File([b], file.name.replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' }); w = c.width; h = c.height; }
+  }
+  bm.close(); return { file: out, w, h };
+}
+/* Загружает картинки из окна; если одна не загрузилась — убирает и остальные */
+async function uploadImgs(files) {
+  const btn = $('#modal-root button.primary'), label = btn && btn.textContent, done = [];
+  try {
+    for (const f of files) {
+      if (btn) btn.textContent = files.length > 1 ? `Загрузка ${done.length + 1} из ${files.length}…` : 'Загрузка…';
+      const p = await prepImg(f), rec = await uploadAndRecord(p.file);
+      done.push(rec.id); upsert('files', { ...rec, w: p.w, h: p.h });
+      imgUrls.set(rec.id, URL.createObjectURL(p.file)); idb.put('img:' + rec.id, { blob: p.file }).catch(() => {});
+    }
+    return done;
+  } catch (e) { done.forEach(removeImg); if (done.length) { persist(); meta.dirty = true; saveMeta(); scheduleSync(); } throw e; }
+  finally { if (btn) btn.textContent = label; }
+}
+function removeImg(fid) { removeFile(fid); idb.del('img:' + fid).catch(() => {}); const u = imgUrls.get(fid); if (u) { URL.revokeObjectURL(u); imgUrls.delete(fid); } }
+const dropQ = q => { (q.files || []).forEach(removeImg); tomb('questions', q.id); };
+function lightbox(u) {
+  closeLight();
+  const d = document.createElement('div'); d.id = 'light'; d.setAttribute('role', 'dialog'); d.setAttribute('aria-label', 'Картинка');
+  d.innerHTML = `<div class="lb"><img src="${u}" alt="Картинка к заданию"></div><button type="button" class="x" aria-label="Закрыть">×</button>`;
+  d.addEventListener('click', e => { if (e.target.tagName === 'IMG') d.classList.toggle('zoom'); else closeLight(); });
+  document.body.appendChild(d); $('.x', d).focus();
+}
+const closeLight = () => { const d = $('#light'); if (d) d.remove(); return !!d; };
+
 /* =====================================================================
    Сессия: экзамены, вопросы, план подготовки
    ===================================================================== */
-/* Статус вопроса хранится строкой q.st — сюда добавятся статусы режима повторения.
-   q.at — когда статус поставлен, q.day — день, на который вопрос перенесён вручную. */
-const QST = { new: 'Не записан', written: 'Записан' };
+/* Пункты двух видов: q.kind 'q' — теория (вопросы), 'p' — задачи (у старых записей kind нет — это вопросы).
+   Статус хранится строкой q.st — сюда добавятся статусы режима повторения.
+   q.at — когда статус поставлен, q.day — день, на который пункт перенесён вручную, q.files — картинки. */
+const KIND = {
+  q: { one: 'Вопрос', many: 'Вопросы', pl: ['вопрос', 'вопроса', 'вопросов'], st: { new: 'Не записан', written: 'Записан' }, done: 'Записаны', none: 'Вопросов' },
+  p: { one: 'Задача', many: 'Задачи', pl: ['задача', 'задачи', 'задач'], st: { new: 'Не решена', written: 'Решена' }, done: 'Решены', none: 'Задач' }
+};
+const kindOf = q => q.kind === 'p' ? 'p' : 'q';
+const plK = (n, k) => plural(n, ...KIND[k].pl);
+const ofK = (list, k) => list.filter(q => kindOf(q) === k);
+/* «5 вопросов, 2 задачи» */
+const cntTxt = list => ['q', 'p'].map(k => [ofK(list, k).length, k]).filter(x => x[0]).map(x => plK(...x)).join(', ');
 const qDone = q => !!q.st && q.st !== 'new';
 const qDoneDay = q => qDone(q) && q.at ? ymd(new Date(q.at)) : '';
 const qsOf = id => live('questions').filter(q => q.examId === id).sort((a, b) => (a.n || 0) - (b.n || 0) || a.id.localeCompare(b.id));
@@ -592,13 +723,12 @@ const examName = x => (subj(x.subjectId) || {}).name || x.title || 'Экзаме
 const examColor = x => (subj(x.subjectId) || {}).color || '#6a55f2';
 const daysTo = s => Math.round((parseYmd(s) - parseYmd(ymd(new Date()))) / 864e5);
 const inDays = n => n === 0 ? 'сегодня' : n === 1 ? 'завтра' : n > 1 ? 'через ' + plural(n, 'день', 'дня', 'дней') : 'прошёл';
-const plQ = n => plural(n, 'вопрос', 'вопроса', 'вопросов');
 function examsSorted() {
   const td = ymd(new Date());
   return live('exams').sort((a, b) => (a.date < td) - (b.date < td) || (a.date < td ? b.date.localeCompare(a.date) : a.date.localeCompare(b.date)));
 }
 
-/* План не хранится, а считается заново: незаписанные вопросы делятся поровну на оставшиеся дни
+/* План не хранится, а считается заново: невыполненные вопросы и задачи (отдельно) делятся поровну на оставшиеся дни
    (без выходных и дня экзамена). Записанные сегодня входят в норму дня, поэтому отметка
    не подтягивает на сегодня новые вопросы, а несделанное само переходит на следующие дни. */
 function examPlan(x) {
@@ -606,22 +736,26 @@ function examPlan(x) {
   for (let d = parseYmd(x.start); ymd(d) < x.date; d = addDays(d, 1)) {
     const k = ymd(d); days.push(map[k] = { d: k, off: off.has(k), past: k < td, done: [], pin: [], auto: [] });
   }
-  const num = new Map(qs.map((q, i) => [q.id, i + 1])), when = new Map(), pool = [];
+  const num = new Map(), when = new Map(), pool = { q: [], p: [] };
+  ['q', 'p'].forEach(k => ofK(qs, k).forEach((q, i) => num.set(q.id, i + 1)));
   qs.forEach(q => {
     if (qDone(q)) { const m = map[qDoneDay(q)]; if (m) m.done.push(q); return; }
-    const m = map[q.day]; if (m && !m.past) m.pin.push(q); else pool.push(q);
+    const m = map[q.day]; if (m && !m.past) m.pin.push(q); else pool[kindOf(q)].push(q);
   });
-  const act = days.filter(m => !m.past && !m.off), fixed = m => m.pin.length + m.done.length;
-  let rem = pool.length + act.reduce((n, m) => n + fixed(m), 0);
-  act.forEach((m, i) => {
-    m.auto = pool.splice(0, Math.max(0, Math.ceil(rem / (act.length - i)) - fixed(m)));
-    rem -= fixed(m) + m.auto.length;
+  const act = days.filter(m => !m.past && !m.off);
+  ['q', 'p'].forEach(k => {
+    const fixed = m => ofK(m.pin, k).length + ofK(m.done, k).length;
+    let rem = pool[k].length + act.reduce((n, m) => n + fixed(m), 0);
+    act.forEach((m, i) => {
+      const f = fixed(m), take = pool[k].splice(0, Math.max(0, Math.ceil(rem / (act.length - i)) - f));
+      m.auto.push(...take); rem -= f + take.length;
+    });
   });
   days.forEach(m => {
-    m.qs = [...m.done, ...m.pin, ...m.auto].sort((a, b) => num.get(a.id) - num.get(b.id));
+    m.qs = [...m.done, ...m.pin, ...m.auto].sort((a, b) => (kindOf(a) === 'p') - (kindOf(b) === 'p') || num.get(a.id) - num.get(b.id));
     [...m.pin, ...m.auto].forEach(q => when.set(q.id, m.d));
   });
-  return { qs, days, num, when, rest: pool, today: map[td], act, done: qs.filter(qDone).length };
+  return { qs, days, num, when, rest: [...pool.q, ...pool.p], today: map[td], act, done: qs.filter(qDone).length };
 }
 /* 1,2,3,7 -> «1–3, 7» */
 function ranges(ns) {
@@ -629,60 +763,81 @@ function ranges(ns) {
   ns.forEach(n => { const l = out[out.length - 1]; if (l && n === l[1] + 1) l[1] = n; else out.push([n, n]); });
   return out.map(([a, b]) => a === b ? a : b === a + 1 ? `${a}, ${b}` : `${a}–${b}`).join(', ');
 }
+const numsTxt = (list, P) => ['q', 'p'].map(k => ofK(list, k).map(q => P.num.get(q.id))).map((ns, i) => !ns.length ? '' : (!i ? '№ ' : ns.length > 1 ? 'задачи ' : 'задача ') + ranges(ns)).filter(Boolean).join(' · ');
 function qHtml(q, P, info) {
-  const done = qDone(q), w = P.when.get(q.id);
-  const m = !info ? '' : done ? (q.at ? 'Записан ' + fmtDate(new Date(q.at)) : 'Записан') : w ? `План: ${fmtDateFull(w)}${q.day === w ? ' · перенесён вручную' : ''}` : '';
-  return `<div class="item task q ${done ? 'done' : ''}"><button type="button" class="chk" data-act="toggleQ" data-id="${q.id}" aria-label="${done ? 'Снять отметку «записан»' : 'Отметить записанным'}">${done ? CHECK : ''}</button>
-    <div class="body" data-act="editQ" data-id="${q.id}"><div class="t"><span class="qn">${P.num.get(q.id)}.</span> ${esc(q.text)}</div>${m ? `<div class="m">${esc(m)}</div>` : ''}</div></div>`;
+  const done = qDone(q), w = P.when.get(q.id), k = kindOf(q), st = KIND[k].st[q.st] || KIND[k].st.written;
+  const m = !info ? '' : done ? st + (q.at ? ' ' + fmtDate(new Date(q.at)) : '') : w ? `План: ${fmtDateFull(w)}${q.day === w ? ' · перенос вручную' : ''}` : '';
+  return `<div class="item task q ${done ? 'done' : ''}"><button type="button" class="chk" data-act="toggleQ" data-id="${q.id}" aria-label="${done ? 'Снять отметку' : 'Отметить: ' + KIND[k].st.written.toLowerCase()}">${done ? CHECK : ''}</button>
+    <div class="body"><div data-act="editQ" data-id="${q.id}"><div class="t"><span class="qn">${!q.text || (!info && k === 'p') ? KIND[k].one + ' ' : ''}${P.num.get(q.id)}${q.text ? '.' : ''}</span> ${tex(q.text)}</div>${m ? `<div class="m">${esc(m)}</div>` : ''}</div>${imgsHtml(q)}</div></div>`;
+}
+/* Что написать вместо плана или перед ним; '' — план есть и его надо выполнять */
+function todayMsg(x, P) {
+  const todoQ = P.qs.filter(q => !qDone(q)), todo = cntTxt(todoQ), T = P.today, first = P.act[0];
+  if (!P.qs.length) return 'Вопросы и задачи ещё не добавлены.';
+  if (!todoQ.length) return 'Всё готово: ни вопросов, ни задач не осталось.';
+  if (daysTo(x.date) < 0) return `Экзамен прошёл. Осталось: ${todo}.`;
+  if (!first) return `Дней на подготовку не осталось. Не сделано: ${todo}.`;
+  if (ymd(new Date()) < x.start) return `Подготовка начнётся ${fmtDate(parseYmd(first.d))}, в первый день: ${cntTxt(first.qs)}.`;
+  if (T && T.off && !T.qs.length) return `Сегодня выходной. Дальше — ${fmtDate(parseYmd(first.d))}: ${cntTxt(first.qs)}.`;
+  return T && T.qs.some(q => !qDone(q)) ? '' : 'На сегодня всё готово.';
+}
+/* «Все»: план на сегодня по всем предстоящим экзаменам */
+function allTodayHtml(list) {
+  const ps = list.map(x => ({ x, P: examPlan(x) })).map(o => ({ ...o, qs: o.P.today ? o.P.today.qs : [] }));
+  const left = ps.reduce((n, o) => n + o.qs.filter(q => !qDone(q)).length, 0);
+  return `<div class="card plan-card"><h2>План на сегодня${left ? `<span class="cnt">${left}</span>` : ''}</h2>
+    ${ps.length ? ps.map(({ x, P, qs }) => { const m = todayMsg(x, P), n = cntTxt(qs.filter(q => !qDone(q)));
+      return `<section class="xs" style="--c:${esc(examColor(x))}"><button type="button" class="xs-h" data-act="setExam" data-id="${x.id}"><b>${esc(examName(x))}</b><span>${n ? n + ' · ' : ''}экзамен ${inDays(daysTo(x.date))}</span></button>
+        ${m ? `<div class="empty">${esc(m)}</div>` : ''}${qs.map(q => qHtml(q, P)).join('')}</section>`; }).join('') : '<div class="empty">Предстоящих экзаменов нет.</div>'}</div>`;
 }
 function vSession() {
   const list = examsSorted(), td = ymd(new Date()), next = list.find(x => x.date >= td);
-  const head = `<div class="head"><div><h1>Сессия</h1><div class="sub">${list.length ? `<span>${plural(list.length, 'экзамен', 'экзамена', 'экзаменов')}${next ? ' · ближайший ' + inDays(daysTo(next.date)) : ''}</span>` : ''}</div></div>
-    <div class="actions"><button class="btn primary" data-act="newExam">+ Экзамен</button></div></div>`;
-  if (!list.length) return head + `<div class="card"><h2>Подготовка к экзаменам</h2><div class="empty">Добавьте экзамен, укажите его дату и день начала подготовки, затем вставьте список вопросов. Планер сам разложит их по дням.</div>
-    <div class="btnrow"><button class="btn" data-act="newExam">Добавить экзамен</button></div></div>`;
-  const x = list.find(e => e.id === ui.ex) || list[0], P = examPlan(x), n = P.qs.length, left = n - P.done, dt = daysTo(x.date), c = examColor(x);
-  const sel = list.length < 2 ? '' : `<div class="exsel">${list.map(e => {
+  const head = `<div class="head ses"><div><h1>Сессия</h1><div class="sub">${list.length ? `<span>${plural(list.length, 'экзамен', 'экзамена', 'экзаменов')}${next ? ' · ближайший ' + inDays(daysTo(next.date)) : ''}</span>` : ''}</div></div>
+    <div class="actions"><button class="btn" data-act="sesIO" aria-label="Импорт и экспорт" title="Импорт и экспорт">${SWAP}<span class="wide">Импорт и экспорт</span></button><button class="btn" data-act="newExam">+ Экзамен</button></div></div>`;
+  if (!list.length) return head + `<div class="card"><h2>Подготовка к экзаменам</h2><div class="empty">Добавьте экзамен, укажите его дату и день начала подготовки, затем вставьте список вопросов и задач. Планер сам разложит их по дням.</div>
+    <div class="btnrow"><button class="btn primary" data-act="newExam">Добавить экзамен</button><button class="btn" data-act="sesIO">Загрузить из файла</button></div></div>`;
+  const isAll = ui.ex === 'all' && list.length > 1, x = list.find(e => e.id === ui.ex) || list[0], P = examPlan(x), n = P.qs.length, left = n - P.done, dt = daysTo(x.date), c = examColor(x);
+  const sel = list.length < 2 ? '' : `<div class="exsel"><button type="button" class="exc exall ${isAll ? 'on' : ''}" data-act="setExam" data-id="all" aria-pressed="${isAll}" title="План на сегодня по всем предметам"><b>Все</b></button>${list.map(e => {
     const q = qsOf(e.id), dn = q.filter(qDone).length;
-    return `<button type="button" class="exc ${e.id === x.id ? 'on' : ''} ${e.date < td ? 'gone' : ''}" data-act="setExam" data-id="${e.id}" style="--c:${esc(examColor(e))}" ${e.id === x.id ? 'aria-pressed="true"' : 'aria-pressed="false"'}><b>${esc(examName(e))}</b><span>${esc(fmtDate(parseYmd(e.date)))} · ${inDays(daysTo(e.date))}</span><i><u style="width:${q.length ? Math.round(dn / q.length * 100) : 0}%"></u></i></button>`;
+    return `<button type="button" class="exc ${!isAll && e.id === x.id ? 'on' : ''} ${e.date < td ? 'gone' : ''}" data-act="setExam" data-id="${e.id}" style="--c:${esc(examColor(e))}" aria-pressed="${!isAll && e.id === x.id}"><b>${esc(examName(e))}</b><span>${esc(fmtDate(parseYmd(e.date)))} · ${inDays(daysTo(e.date))}</span><i><u style="width:${q.length ? Math.round(dn / q.length * 100) : 0}%"></u></i></button>`;
   }).join('')}</div>`;
+  if (isAll) return head + sel + allTodayHtml(list.filter(e => e.date >= td));
   const hero = `<div class="hero exam" style="--c:${esc(c)}"><button type="button" class="ib hero-e" data-act="editExam" data-id="${x.id}" aria-label="Изменить экзамен" title="Изменить экзамен">${PEN}</button>
     <div class="hero-k">Экзамен ${inDays(dt)}</div><div class="hero-t">${esc(examName(x))}</div>
     <div class="hero-m"><span>${CAL}${esc(fmtDateFull(x.date))}</span><span>Подготовка с ${esc(fmtDate(parseYmd(x.start)))}</span></div>
-    ${n ? `<div class="bar"><i style="width:${Math.round(P.done / n * 100)}%"></i></div><div class="hero-n">Записано ${P.done} из ${n}</div>` : ''}</div>`;
-  if (!n) return head + sel + hero + `<div class="card"><h2>Вопросы к экзамену</h2><div class="empty">Вопросов пока нет. Вставьте весь список сразу: каждая строка станет отдельным вопросом.</div>
-    <div class="btnrow"><button class="btn primary" data-act="newQs" data-id="${x.id}">Вставить список вопросов</button></div></div>`;
+    ${n ? `<div class="bar"><i style="width:${Math.round(P.done / n * 100)}%"></i></div><div class="hero-n">${['q', 'p'].map(k => { const l = ofK(P.qs, k); return l.length ? `${k === 'q' ? 'Записано' : 'Решено'} ${l.filter(qDone).length} из ${l.length}` : ''; }).filter(Boolean).join(' · ')}</div>` : ''}</div>`;
+  if (!n) return head + sel + hero + `<div class="card"><h2>Вопросы и задачи</h2><div class="empty">Пока пусто. Вставьте весь список вопросов сразу: каждая строка станет отдельным вопросом. Задачи можно добавить списком или картинками.</div>
+    <div class="btnrow"><button class="btn primary" data-act="newQs" data-id="${x.id}" data-k="q">Вставить вопросы</button><button class="btn" data-act="newQs" data-id="${x.id}" data-k="p">Добавить задачи</button></div></div>`;
 
-  const T = P.today, first = P.act[0], cnt = k => `<span class="cnt">${k}</span>`;
+  const T = P.today, cnt = k => `<span class="cnt">${k}</span>`;
+  const leftK = k => ofK(P.qs, k).filter(q => !qDone(q)).length;
   const stats = `<div class="stats"><div class="stat s1"><i class="si">${CLOCK}</i><div><b>${Math.max(0, dt)}</b><span>${plural(Math.max(0, dt), 'день', 'дня', 'дней').replace(/^\d+ /, '')} до экзамена</span></div></div>
-    <div class="stat s2"><i class="si">${CHECKS}</i><div><b>${left}</b><span>осталось записать</span></div></div>
-    <div class="stat s3"><i class="si">${CAL}</i><div><b>${left && P.act.length ? Math.ceil(left / P.act.length) : 0}</b><span>в день в среднем</span></div></div></div>`;
-  let msg = '';
-  if (!left) msg = 'Все вопросы записаны.';
-  else if (dt < 0) msg = `Экзамен прошёл. Не записано: ${plQ(left)}.`;
-  else if (!P.act.length) msg = `Дней на подготовку не осталось. Не записано: ${plQ(left)}.`;
-  else if (td < x.start) msg = `Подготовка начнётся ${fmtDate(parseYmd(first.d))}, в первый день — ${plQ(first.qs.length)}.`;
-  else if (T && T.off && !T.qs.length) msg = `Сегодня выходной. Дальше — ${fmtDate(parseYmd(first.d))}, ${plQ(first.qs.length)}.`;
+    <div class="stat s2"><i class="si">${CHECKS}</i><div><b>${leftK('q')}</b><span>${plK(leftK('q'), 'q').replace(/^\d+ /, '')} осталось</span></div></div>
+    ${ofK(P.qs, 'p').length ? `<div class="stat s3"><i class="si">${PEN}</i><div><b>${leftK('p')}</b><span>${plK(leftK('p'), 'p').replace(/^\d+ /, '')} осталось</span></div></div>`
+      : `<div class="stat s3"><i class="si">${CAL}</i><div><b>${left && P.act.length ? Math.ceil(left / P.act.length) : 0}</b><span>в день в среднем</span></div></div>`}</div>`;
+  const msg = todayMsg(x, P);
   const tl = T ? T.qs.filter(q => !qDone(q)).length : 0;
-  const today = `<div class="card plan-card"><h2>План на сегодня${tl ? cnt(tl) : ''}</h2>${msg ? `<div class="empty">${esc(msg)}</div>` : !tl ? '<div class="empty">На сегодня всё готово.</div>' : ''}${T ? T.qs.map(q => qHtml(q, P)).join('') : ''}</div>`;
+  const today = `<div class="card plan-card"><h2>План на сегодня${tl ? cnt(tl) : ''}</h2>${msg ? `<div class="empty">${esc(msg)}</div>` : ''}${T ? T.qs.map(q => qHtml(q, P)).join('') : ''}</div>`;
 
   const row = m => {
     const dn = m.qs.filter(qDone).length, open = ui.pday === m.d, d = parseYmd(m.d);
     return `<div class="pday ${m.off ? 'off' : ''} ${m.d === td ? 'is-today' : ''} ${open ? 'open' : ''}"><div class="pd-r">
       <button type="button" class="pd-b" data-act="openDay" data-d="${m.d}" aria-expanded="${open}"><span class="pd-d"><b>${d.getDate()}</b><small>${DAYS_SHORT[isoDow(d) - 1]}</small></span>
-        <span class="pd-t"><b>${m.off && !m.qs.length ? 'Выходной' : m.past ? (dn ? 'Записано: ' + dn : 'Ничего не записано') : m.qs.length ? plQ(m.qs.length) : 'Свободно'}</b><small>${m.qs.length ? '№ ' + ranges(m.qs.map(q => P.num.get(q.id))) : esc(fmtDate(d))}</small></span>${m.d === td ? '<em class="badge">сегодня</em>' : ''}</button>
+        <span class="pd-t"><b>${m.off && !m.qs.length ? 'Выходной' : m.past ? (dn ? 'Сделано: ' + cntTxt(m.qs) : 'Ничего не сделано') : m.qs.length ? cntTxt(m.qs) : 'Свободно'}</b><small>${m.qs.length ? numsTxt(m.qs, P) : esc(fmtDate(d))}</small></span>${m.d === td ? '<em class="badge">сегодня</em>' : ''}</button>
       ${m.past ? '' : `<button type="button" class="btn small" data-act="toggleOff" data-id="${x.id}" data-d="${m.d}">${m.off ? 'Вернуть' : 'Выходной'}</button>`}</div>
-      ${open ? `<div class="pd-l">${m.qs.length ? m.qs.map(q => qHtml(q, P)).join('') : '<div class="empty">Вопросов на этот день нет.</div>'}</div>` : ''}</div>`;
+      ${open ? `<div class="pd-l">${m.qs.length ? m.qs.map(q => qHtml(q, P)).join('') : '<div class="empty">На этот день ничего нет.</div>'}</div>` : ''}</div>`;
   };
   const past = P.days.filter(m => m.past), fut = P.days.filter(m => !m.past);
   const plan = `<div class="card"><h2>План по дням</h2>
     ${past.length ? `<button type="button" class="btn small pd-more" data-act="togglePast" aria-expanded="${ui.ppast}">${ui.ppast ? 'Скрыть прошедшие дни' : `Прошедшие дни (${past.length})`}</button>${ui.ppast ? past.map(row).join('') : ''}` : ''}
     ${fut.length ? fut.map(row).join('') : '<div class="empty">Впереди дней подготовки нет.</div>'}
-    ${P.act.length ? '<div class="note">Вопросы делятся поровну на оставшиеся дни. Если что-то не успели, план пересчитается сам. Чтобы перенести один вопрос на другой день, нажмите на его текст.</div>' : ''}</div>`;
-  const flt = ui.qf === 'todo' ? P.qs.filter(q => !qDone(q)) : ui.qf === 'done' ? P.qs.filter(qDone) : P.qs;
-  const all = `<div class="card"><div class="cal-dh"><h2>Все вопросы${cnt(n)}</h2><button type="button" class="btn small" data-act="newQs" data-id="${x.id}">+ Вопросы</button></div>
-    <div class="seg2 qf">${[['all', 'Все', n], ['todo', 'Осталось', left], ['done', 'Записаны', P.done]].map(([k, l, v]) => `<button type="button" class="segb ${ui.qf === k ? 'on' : ''}" data-act="setQF" data-v="${k}">${l} ${v}</button>`).join('')}</div>
-    ${flt.length ? flt.map(q => qHtml(q, P, true)).join('') : '<div class="empty">Здесь пока пусто.</div>'}</div>`;
+    ${P.act.length ? '<div class="note">Вопросы и задачи делятся поровну на оставшиеся дни. Если что-то не успели, план пересчитается сам. Чтобы перенести пункт на другой день, нажмите на его текст.</div>' : ''}</div>`;
+  const kd = ui.qk === 'p' ? 'p' : 'q', K = KIND[kd], ks = ofK(P.qs, kd), kl = leftK(kd);
+  const flt = ui.qf === 'todo' ? ks.filter(q => !qDone(q)) : ui.qf === 'done' ? ks.filter(qDone) : ks;
+  const all = `<div class="card"><div class="qhead"><div class="seg2 qf" role="tablist">${['q', 'p'].map(k => `<button type="button" role="tab" aria-selected="${k === kd}" class="segb ${k === kd ? 'on' : ''}" data-act="setQK" data-v="${k}">${KIND[k].many} ${ofK(P.qs, k).length}</button>`).join('')}</div>
+      <button type="button" class="btn small" data-act="newQs" data-id="${x.id}" data-k="${kd}">+ ${K.many}</button></div>
+    ${ks.length ? `<div class="qflt">${[['all', 'Все', ks.length], ['todo', 'Осталось', kl], ['done', K.done, ks.length - kl]].map(([k, l, v]) => `<button type="button" class="chip ${ui.qf === k ? 'on' : ''}" data-act="setQF" data-v="${k}">${l} ${v}</button>`).join('')}</div>` : ''}
+    ${flt.length ? flt.map(q => qHtml(q, P, true)).join('') : `<div class="empty">${ks.length ? 'Здесь пока пусто.' : kd === 'p' ? 'Задач пока нет. Их можно вставить списком или добавить картинками.' : 'Вопросов пока нет. Вставьте весь список сразу.'}</div>`}</div>`;
   return head + sel + hero + stats + `<div class="today-grid"><div>${today}${plan}</div><div>${all}</div></div>`;
 }
 
@@ -801,6 +956,7 @@ function classMenu(id, date) {
     <div class="buttons"><button type="button" class="btn grow" data-act="editClass" data-id="${c.id}">Изменить пару</button></div>`, () => closeModal());
 }
 
+const SWAP = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 20V5M4 9l4-4 4 4M16 4v15M12 15l4 4 4-4"/></svg>';
 const UPL = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>';
 const dropHtml = kind => `<label class="drop"><input type="file" multiple data-change="${kind}" hidden>${UPL}
   <b>Перетащите файлы сюда</b><span>или нажмите, чтобы выбрать · Ctrl+V — вставить из буфера</span></label>`;
@@ -844,13 +1000,20 @@ function linkModal(id) {
     });
 }
 
+const pendUrl = f => f._u || (f._u = URL.createObjectURL(f));
 function attHtml() {
+  if (draft.img) return `<div class="thumbs">${draft.files.map(id => `<div class="th">${imgsHtml({ files: [id] })}<button type="button" class="x" data-act="rmAtt" data-v="${id}" aria-label="Убрать картинку">×</button></div>`).join('')}${draft.pending.map((f, i) => `<div class="th"><div class="qimgs"><span class="qimg ok"><img src="${pendUrl(f)}" alt="Новая картинка"></span></div><button type="button" class="x" data-act="rmPend" data-v="${i}" aria-label="Убрать картинку">×</button></div>`).join('')}</div>`;
   const rows = [];
   draft.files.forEach(fid => { const f = byId('files', fid); if (f) rows.push(`<div class="item"><div class="body"><div class="t" data-act="openFile" data-id="${fid}" style="cursor:pointer">${esc(f.name)}</div><div class="m">${fmtSize(f.size)}</div></div><button type="button" class="btn small danger" data-act="rmAtt" data-v="${fid}">Убрать</button></div>`); });
   draft.pending.forEach((f, i) => rows.push(`<div class="item"><div class="body"><div class="t">${esc(f.name)}</div><div class="m">${fmtSize(f.size)} · будет загружен при сохранении</div></div><button type="button" class="btn small danger" data-act="rmPend" data-v="${i}">Убрать</button></div>`));
   return rows.join('');
 }
-const refreshAtt = () => { const a = $('#att'); if (a) a.innerHTML = attHtml(); };
+const refreshAtt = () => {
+  const a = $('#att'); if (!a) return;
+  if (draft.img) { const bad = draft.pending.filter(f => !/^image\//.test(f.type)); if (bad.length) { draft.pending = draft.pending.filter(f => !bad.includes(f)); setTimeout(() => toast('Сюда можно добавить только картинки')); } }
+  a.innerHTML = attHtml();
+  if (draft.img) { hydrateImgs(a); const e = $('#qEach'); if (e) e.classList.toggle('hidden', draft.pending.length < 2); }
+};
 
 const subRow = x => `<div class="subrow ${x.done ? 'done' : ''}" data-sid="${x.id}"><button type="button" class="chk sm" data-act="subTick" aria-label="Отметить">${x.done ? CHECK : ''}</button><input class="subt" value="${esc(x.text)}" maxlength="200" placeholder="Что нужно сделать" autocomplete="off"><button type="button" class="ib" data-act="subRm" aria-label="Удалить подзадачу">×</button></div>`;
 function taskModal(id, preset = {}) {
@@ -896,7 +1059,7 @@ function examModal(id) {
     <label class="f">Начало подготовки<input type="date" name="start" value="${esc(x.start)}" required></label>
     <div class="note" style="margin:-6px 0 14px">В день экзамена вопросы не ставятся: последний день подготовки — накануне.</div>
     <div class="buttons"><button class="btn primary grow">Сохранить</button>${id ? `<button type="button" class="btn danger" data-act="delExam" data-id="${id}">Удалить</button>` : ''}</div>
-    ${n ? `<div class="buttons"><button type="button" class="btn danger grow" data-act="clearQs" data-id="${id}">Удалить все вопросы (${n})</button></div>` : ''}`,
+    ${n ? `<div class="buttons"><button type="button" class="btn danger grow" data-act="clearQs" data-id="${id}">Удалить все вопросы и задачи (${n})</button></div>` : ''}`,
     fd => {
       const date = fd.get('date'), start = fd.get('start');
       if (start >= date) throw new Error('Подготовка должна начинаться раньше экзамена');
@@ -906,14 +1069,16 @@ function examModal(id) {
       const rec = upsert('exams', { ...x, id: id || uid(), subjectId, date, start });
       A.setExam({ dataset: { id: rec.id } }, null, true);
       closeModal(); commit();
-      if (!id) questionsModal(rec.id);
+      if (!id) itemsModal(rec.id, 'q');
     });
 }
-/* Разбор вставленного списка: одна строка — один вопрос; номера и маркеры в начале убираются */
-const Q_NUM = /^(?:(?:вопрос|№)\s*№?\s*)?\d{1,3}(?:\s*[.):](?!\d)\s*|\t\s*)(?=\S)/i, Q_BUL = /^[-–—•*·▪●]\s+(?=\S)/, Q_LONE = /^№?\s*\d{1,3}\s*[.)]?$/;
+/* Разбор вставленного списка: одна строка — один пункт; номера и маркеры в начале убираются */
+const Q_NUM = /^(?:(?:вопрос|задача|№)\s*№?\s*)?\d{1,3}(?:\s*[.):](?!\d)\s*|\t\s*)(?=\S)/i, Q_BUL = /^[-–—•*·▪●]\s+(?=\S)/, Q_LONE = /^(?:вопрос|задача)?\s*№?\s*\d{1,3}\s*[.):]?$/i;
+/* формула, занимающая несколько строк, не должна распасться на разные пункты */
+const oneLineTex = t => t.replace(/\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\begin\{([a-zA-Z]+\*?)\}[\s\S]+?\\end\{\1\}/g, m => m.length > 3000 || m.split('\n').slice(1).some(l => Q_NUM.test(l.trim())) ? m : m.replace(/\s*\r?\n\s*/g, ' '));
 function parseQs(text, join) {
   const out = []; let loose = 0, nums = 0, lone = false;
-  text.split(/\r\n?|[\n\u000b\u2028\u2029]/).map(l => l.trim()).filter(Boolean).forEach(l => {
+  oneLineTex(text).split(/\r\n?|[\n\u000b\u2028\u2029]/).map(l => l.trim()).filter(Boolean).forEach(l => {
     if (Q_LONE.test(l)) { lone = true; return; }        // номер отдельной строкой (так копируется из таблиц)
     const num = lone || Q_NUM.test(l), t = l.replace(Q_NUM, '').replace(Q_BUL, '').replace(/\s+/g, ' ');
     lone = false; if (num) nums++; else if (nums) loose++;
@@ -921,36 +1086,182 @@ function parseQs(text, join) {
   });
   return { list: out, mixed: nums > 1 && loose > 0 };
 }
-function questionsModal(examId) {
+const TEX_HINT = 'Формулы LaTeX показываются как в учебнике: $E = mc^2$ в строке, $$…$$ на отдельной.';
+const cleanText = t => (t || '').replace(/\r/g, '').replace(/[ \t]+/g, ' ').replace(/ *\n */g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+/* Добавление вопросов ('q') или задач ('p'): списком или по одной, с картинками */
+function itemsModal(examId, k) {
   const x = byId('exams', examId); if (!x) return;
-  const f = openModal('Вопросы: ' + examName(x), `
-    <label class="f">Список вопросов<textarea id="qText" name="text" rows="10" placeholder="Вставьте все вопросы сразу.&#10;Каждая строка — отдельный вопрос."></textarea></label>
-    <label class="chkrow hidden" id="qJoin"><input type="checkbox" name="join" data-change="qPreview"> Присоединять строки без номера к предыдущему вопросу</label>
-    <div id="qPrev" class="note" aria-live="polite" style="margin:-4px 0 14px"></div>
+  const K = KIND[k], one = k === 'p';
+  draft = { files: [], pending: [], removed: [], img: true };
+  const f = openModal(`${K.many}: ${examName(x)}`, `
+    <div class="seg"><input type="radio" name="how" id="h1" value="list" ${one ? '' : 'checked'} data-change="qHow"><label for="h1">Списком</label>
+      <input type="radio" name="how" id="h2" value="one" ${one ? 'checked' : ''} data-change="qHow"><label for="h2">${one ? 'С картинкой' : 'По одному'}</label></div>
+    <div id="qList" class="${one ? 'hidden' : ''}">
+      <label class="f">Список<textarea id="qText" name="text" rows="10" placeholder="Вставьте всё сразу.&#10;Каждая строка — ${one ? 'отдельная задача' : 'отдельный вопрос'}."></textarea></label>
+      <label class="chkrow hidden" id="qJoin"><input type="checkbox" name="join" ${one ? 'checked' : ''} data-change="qPreview"> Присоединять строки без номера к предыдущ${one ? 'ей задаче' : 'ему вопросу'}</label>
+      <div id="qPrev" class="note" aria-live="polite" data-k="${k}" style="margin:-4px 0 14px"></div></div>
+    <div id="qOne" class="${one ? '' : 'hidden'}">${oneHtml('', k)}
+      <label class="chkrow hidden" id="qEach"><input type="checkbox" name="each"> Каждая картинка — ${one ? 'отдельная задача' : 'отдельный вопрос'}</label></div>
     <div class="buttons"><button class="btn primary grow">Добавить</button></div>`,
-    fd => {
-      const { list } = parseQs(fd.get('text') || '', !!fd.get('join'));
-      if (!list.length) throw new Error('Вставьте хотя бы один вопрос');
-      let n = qsOf(examId).reduce((m, q) => Math.max(m, q.n || 0), 0);
-      list.forEach(text => upsert('questions', { id: uid(), examId, n: ++n, text, st: 'new', at: 0, day: '' }));
-      closeModal(); commit(); toast('Добавлено: ' + plQ(list.length));
+    async fd => {
+      let n = ofK(qsOf(examId), k).reduce((m, q) => Math.max(m, q.n || 0), 0);
+      const add = (text, files = []) => upsert('questions', { id: uid(), examId, kind: k, n: ++n, text, files, st: 'new', at: 0, day: '' });
+      let cnt = 1;
+      if (fd.get('how') === 'list') {
+        const { list } = parseQs(fd.get('text') || '', !!fd.get('join'));
+        if (!list.length) throw new Error('Вставьте хотя бы одну строку');
+        list.forEach(t => add(t)); cnt = list.length;
+      } else {
+        const text = cleanText(fd.get('one')), pics = [...draft.pending];
+        if (!text && !pics.length) throw new Error('Напишите текст или добавьте картинку');
+        const ids = await uploadImgs(pics);
+        if (fd.get('each') && ids.length > 1) { ids.forEach((id, i) => add(i ? '' : text, [id])); cnt = ids.length; } else add(text, ids);
+      }
+      ui.qk = k; closeModal(); commit(); toast('Добавлено: ' + plK(cnt, k));
     });
-  C.qPreview(); $('#qText', f).focus();
+  C.qPreview(); if (!one) $('#qText', f).focus();
+}
+/* Поле текста с просмотром формул и картинки — общее для добавления и правки */
+const oneHtml = (text, k) => `<label class="f">Текст${k === 'p' ? ' <span class="opt">(можно только картинку)</span>' : ''}<textarea id="qOneText" name="one">${esc(text)}</textarea></label>
+    <div id="qLive" class="qlive hidden"></div>
+    <div class="files"><div id="att">${attHtml()}</div>${dropHtml('pickImg').replace('type="file"', 'type="file" accept="image/*"').replace('Перетащите файлы сюда', 'Добавить картинку').replace('или нажмите, чтобы выбрать · Ctrl+V — вставить из буфера', 'Нажмите, перетащите или вставьте через Ctrl+V')}</div>`;
+/* ---------- Сессия: импорт и экспорт ---------- */
+const SES_APP = 'planner-session';
+/* Файл: экзамены, предметы, вопросы и задачи; картинки вложены внутрь. prog — вместе с отметками */
+async function sessionFile(ids, pics, prog) {
+  const ex = live('exams').filter(x => ids.includes(x.id)), qs = ex.flatMap(x => qsOf(x.id)), sub = new Set(ex.map(x => x.subjectId));
+  const out = { app: SES_APP, v: 1, saved: new Date().toISOString(), progress: prog,
+    subjects: live('subjects').filter(s => sub.has(s.id)).map(({ id, name, color }) => ({ id, name, color })),
+    exams: ex.map(x => ({ id: x.id, subjectId: x.subjectId, title: examName(x), date: x.date, start: x.start, u: x.u, ...(prog ? { off: x.off || [] } : {}) })),
+    questions: qs.map(q => ({ id: q.id, examId: q.examId, kind: kindOf(q), n: q.n, text: q.text, files: q.files || [], u: q.u, ...(prog ? { st: q.st || 'new', at: q.at || 0, day: q.day || '' } : {}) })), images: {} };
+  let miss = 0, ask = true;
+  if (pics) for (const fid of new Set(qs.flatMap(q => q.files || []))) {
+    const f = byId('files', fid); if (!f) continue;
+    let u = null; try { u = await imgLoad(fid, ask); } catch (e) { ask = false; }
+    if (!u) { miss++; continue; }
+    const b = await (await fetch(u)).blob();
+    out.images[fid] = { name: f.name, data: await new Promise((r, j) => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.onerror = j; fr.readAsDataURL(b); }) };
+  }
+  return { out, miss };
+}
+/* Файл мог прислать кто угодно, поэтому берём только известные поля и проверяем каждое */
+function readSession(text) {
+  let j; try { j = JSON.parse(text); } catch (e) { throw new Error('Не удалось прочитать файл: он повреждён или это не файл планера'); }
+  if (!j || !Array.isArray(j.exams) || !Array.isArray(j.questions)) throw new Error('В этом файле нет данных «Сессии»');
+  const okId = v => typeof v === 'string' && /^[\w-]{1,60}$/.test(v), str = (v, n) => typeof v === 'string' ? v.slice(0, n) : '', num = v => Number.isFinite(+v) ? +v : 0;
+  const okD = v => typeof v === 'string' && /^\d{4}-\d\d-\d\d$/.test(v) && ymd(parseYmd(v)) === v, now = Date.now(), prog = j.progress !== false;
+  const list = a => (Array.isArray(a) ? a : []).filter(x => x && !x.d && okId(x.id));
+  const subjects = list(j.subjects).map(s => ({ id: s.id, name: str(s.name, 80).trim(), color: /^#[0-9a-f]{6}$/i.test(s.color) ? s.color : COLORS[0] })).filter(s => s.name);
+  const exams = list(j.exams).filter(x => okD(x.date) && okD(x.start) && x.start < x.date && parseYmd(x.date) - parseYmd(x.start) <= 371 * 864e5)
+    .map(x => ({ id: x.id, subjectId: okId(x.subjectId) ? x.subjectId : null, title: str(x.title, 80), date: x.date, start: x.start, u: Math.min(num(x.u), now), ...(prog ? { off: (Array.isArray(x.off) ? x.off : []).filter(okD) } : {}) }));
+  const questions = list(j.questions).filter(q => okId(q.examId)).map(q => ({ id: q.id, examId: q.examId, kind: q.kind === 'p' ? 'p' : 'q', n: num(q.n), text: str(q.text, 20000), files: (Array.isArray(q.files) ? q.files : []).filter(okId), u: Math.min(num(q.u), now),
+    ...(prog ? { st: /^[a-z]{1,20}$/.test(q.st) ? q.st : 'new', at: Math.min(num(q.at), now), day: okD(q.day) ? q.day : '' } : {}) }));
+  const images = {};
+  Object.entries(j.images && typeof j.images === 'object' ? j.images : {}).forEach(([k, v]) => { if (okId(k) && v && /^data:image\/(png|jpeg|webp|gif);base64,/.test(v.data)) images[k] = { name: str(v.name, 200) || 'Картинка', data: v.data }; });
+  if (!exams.length) throw new Error('В файле нет экзаменов с правильными датами');
+  return { subjects, exams, questions, images };
+}
+/* Что изменит импорт: чего нет — добавится (и удалённое вернётся), что есть — заменится, только если в файле новее */
+function sessionDiff(D) {
+  const pick = (c, x) => { const l = byId(c, x.id); return !l ? 'new' : (x.u || 0) > (l.u || 0) ? 'upd' : 'same'; };
+  const ids = new Set(D.exams.map(x => x.id)), qs = D.questions.filter(q => ids.has(q.examId)).map(q => ({ q, how: pick('questions', q) }));
+  const exams = D.exams.map(x => ({ x, how: pick('exams', x), qs: qs.filter(o => o.q.examId === x.id) }));
+  const need = new Set(qs.filter(o => o.how !== 'same').flatMap(o => o.q.files).filter(f => !byId('files', f)));
+  return { exams, qs, pics: [...need].filter(f => D.images[f]), lost: [...need].filter(f => !D.images[f]).length, any: exams.some(e => e.how !== 'same') || qs.some(o => o.how !== 'same') };
+}
+async function applySession(D, withPics) {
+  const df = sessionDiff(D), map = new Map();
+  if (withPics && df.pics.length) {
+    const files = await Promise.all(df.pics.map(async f => { const b = await (await fetch(D.images[f].data)).blob(); return new File([b], D.images[f].name, { type: b.type }); }));
+    (await uploadImgs(files)).forEach((id, i) => map.set(df.pics[i], id));
+  }
+  const subId = x => {
+    if (subj(x.subjectId)) return x.subjectId;
+    const s = D.subjects.find(v => v.id === x.subjectId), name = (s && s.name || x.title).trim(); if (!name) return null;
+    const same = live('subjects').find(v => v.name.trim().toLowerCase() === name.toLowerCase());
+    return same ? same.id : upsert('subjects', { id: uid(), name, color: s ? s.color : COLORS[live('subjects').length % COLORS.length] }).id;
+  };
+  df.exams.filter(e => e.how !== 'same').forEach(({ x }) => upsert('exams', { ...(byId('exams', x.id) || {}), ...x, subjectId: subId(x) }));
+  df.qs.filter(o => o.how !== 'same').forEach(({ q }) => {
+    const old = byId('questions', q.id), files = q.files.map(f => byId('files', f) ? f : map.get(f)).filter(Boolean);
+    if (old) (old.files || []).filter(f => !files.includes(f)).forEach(removeImg);
+    upsert('questions', { ...(old || { st: 'new', at: 0, day: '' }), ...q, files });
+  });
+  return df;
+}
+function sessionIO() {
+  const list = examsSorted(), cur = list.find(x => x.id === ui.ex), imp = !list.length;
+  let D = null, df = null;
+  draft = { files: [], pending: [], removed: [], onFiles: fs => take(fs[0]) };
+  const pics = live('questions').some(q => (q.files || []).length);
+  const f = openModal('Импорт и экспорт', `
+    <div class="seg"><input type="radio" name="io" id="io1" value="exp" ${imp ? 'disabled' : 'checked'}><label for="io1">Сохранить в файл</label>
+      <input type="radio" name="io" id="io2" value="imp" ${imp ? 'checked' : ''}><label for="io2">Загрузить из файла</label></div>
+    <div id="ioExp" class="${imp ? 'hidden' : ''}">
+      <label class="f">Что сохранить<select name="what"><option value="all">Все экзамены (${list.length})</option>${list.map(x => `<option value="${x.id}" ${cur === x ? 'selected' : ''}>${esc(examName(x))}, ${esc(fmtDate(parseYmd(x.date)))}</option>`).join('')}</select></label>
+      <label class="chkrow"><input type="checkbox" name="prog" checked> Вместе с отметками и выходными</label>
+      ${pics ? '<label class="chkrow"><input type="checkbox" name="pics" checked> Вместе с картинками</label>' : ''}
+      <div class="note" style="margin:-4px 0 14px">В файл попадут даты, вопросы и задачи. Если отдаёте его другому человеку, снимите галочку с отметок.</div></div>
+    <div id="ioImp" class="${imp ? '' : 'hidden'}">
+      <label class="drop"><input type="file" accept=".json,application/json" hidden>${UPL}<b id="ioName">Выбрать файл</b><span>Нажмите или перетащите сюда файл, сохранённый из «Сессии»</span></label>
+      <div id="ioPrev" aria-live="polite"></div>
+      <label class="chkrow hidden" id="ioPics"><input type="checkbox" name="ipics"> <span></span></label></div>
+    <div class="buttons"><button class="btn primary grow">${imp ? 'Загрузить' : 'Сохранить файл'}</button></div>`,
+    async fd => {
+      if (fd.get('io') === 'imp') {
+        if (!D) throw new Error('Сначала выберите файл');
+        if (!df.any) { closeModal(); return toast('Всё из этого файла уже есть'); }
+        await applySession(D, !!fd.get('ipics'));
+        ui.ex = D.exams.length > 1 ? 'all' : D.exams[0].id; ui.pday = null; ui.qf = 'all'; lsSet('planner.exam', ui.ex);
+        closeModal(); commit(); toast('Загружено из файла');
+        return;
+      }
+      const w = fd.get('what'), btn = $('button.primary', f); btn.textContent = 'Готовлю файл…';
+      try {
+        const { out, miss } = await sessionFile(w === 'all' ? list.map(x => x.id) : [w], !!fd.get('pics'), !!fd.get('prog'));
+        const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(out)], { type: 'application/json' }));
+        a.download = `Сессия ${w === 'all' ? '' : examName(byId('exams', w)).replace(/[\\/:*?"<>|]/g, '') + ' '}${ymd(new Date())}.json`;
+        document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+        closeModal(); toast(miss ? `Файл сохранён, но без картинок: ${miss}. Войдите в Google и повторите` : 'Файл сохранён');
+      } finally { btn.textContent = 'Сохранить файл'; }
+    });
+  async function take(file) {
+    if (!file) return;
+    D = df = null; $('#ioName', f).textContent = file.name; $('#ioPics', f).classList.add('hidden');
+    try { D = readSession(await file.text()); } catch (e) { $('#ioPrev', f).innerHTML = `<div class="note od" style="margin:0 0 14px">${esc(errText(e))}</div>`; return; }
+    df = sessionDiff(D);
+    $('#ioPrev', f).innerHTML = df.exams.map(e => {
+      const k = h => e.qs.filter(o => o.how === h).map(o => o.q), a = cntTxt(k('new')), u = cntTxt(k('upd')), all = cntTxt(e.qs.map(o => o.q));
+      const s = e.how === 'new' ? 'Добавится: ' + (all || 'экзамен без вопросов') : [a && 'Добавится: ' + a, u && 'Обновится: ' + u, e.how === 'upd' && 'Обновятся даты'].filter(Boolean).join('. ') || 'Без изменений, всё уже есть';
+      const sb = D.subjects.find(v => v.id === e.x.subjectId);
+      return `<div class="item"><div class="body" style="cursor:default"><div class="t">${esc(sb ? sb.name : examName(e.x))}</div><div class="m">Экзамен ${esc(fmtDateFull(e.x.date))}. ${esc(s)}</div></div></div>`;
+    }).join('') + (df.lost ? `<div class="note" style="margin:0 0 12px">Картинок нет в файле: ${df.lost}. Эти пункты загрузятся без них.</div>` : '');
+    const c = $('#ioPics', f); c.classList.toggle('hidden', !df.pics.length); $('input', c).checked = !!meta.signedIn && df.pics.length > 0;
+    $('span', c).textContent = `Загрузить картинки (${df.pics.length})` + (meta.signedIn ? '' : ' — нужен вход в Google');
+  }
+  f.addEventListener('change', e => {
+    if (e.target.type === 'file') { take(e.target.files[0]); e.target.value = ''; }
+    if (e.target.name === 'io') { const i = e.target.value === 'imp'; $('#ioImp', f).classList.toggle('hidden', !i); $('#ioExp', f).classList.toggle('hidden', i); $('button.primary', f).textContent = i ? 'Загрузить' : 'Сохранить файл'; }
+  });
 }
 function questionModal(id) {
   const q = byId('questions', id), x = q && byId('exams', q.examId); if (!x) return;
-  const P = examPlan(x), days = P.days.filter(m => !m.past), done = qDone(q);
-  openModal('Вопрос ' + P.num.get(id), `
-    <label class="f">Текст вопроса<textarea name="text" required>${esc(q.text)}</textarea></label>
-    <div class="seg">${Object.entries(QST).map(([k, l]) => `<input type="radio" name="st" id="st-${k}" value="${k}" ${(q.st || 'new') === k ? 'checked' : ''}><label for="st-${k}">${l}</label>`).join('')}</div>
+  const P = examPlan(x), days = P.days.filter(m => !m.past), done = qDone(q), k = kindOf(q);
+  draft = { files: (q.files || []).filter(f => byId('files', f)), pending: [], removed: [], img: true };
+  openModal(`${KIND[k].one} ${P.num.get(id)}`, `${oneHtml(q.text, k)}
+    <div class="seg">${Object.entries(KIND[k].st).map(([v, l]) => `<input type="radio" name="st" id="st-${v}" value="${v}" ${(q.st || 'new') === v ? 'checked' : ''}><label for="st-${v}">${l}</label>`).join('')}</div>
     ${!done && days.length ? `<label class="f">День подготовки<select name="day"><option value="">Автоматически${P.when.get(id) && q.day !== P.when.get(id) ? ' — ' + esc(fmtDateFull(P.when.get(id))) : ''}</option>${days.map(m => `<option value="${m.d}" ${q.day === m.d ? 'selected' : ''}>${esc(fmtDateFull(m.d))}${m.off ? ' (выходной)' : ''}</option>`).join('')}</select></label>` : ''}
     <div class="buttons"><button class="btn primary grow">Сохранить</button><button type="button" class="btn danger" data-act="delQ" data-id="${id}">Удалить</button></div>`,
-    fd => {
-      const text = (fd.get('text') || '').trim().replace(/\s+/g, ' '); if (!text) throw new Error('Введите текст вопроса');
-      const st = fd.get('st') || q.st || 'new';
-      upsert('questions', { ...q, text, st, at: st === (q.st || 'new') ? q.at : st === 'new' ? 0 : Date.now(), day: fd.has('day') ? fd.get('day') : q.day });
+    async fd => {
+      const text = cleanText(fd.get('one'));
+      if (!text && !draft.files.length && !draft.pending.length) throw new Error('Напишите текст или добавьте картинку');
+      const { files, removed, pending } = draft, ids = await uploadImgs([...pending]);
+      removed.forEach(removeImg);
+      const st = fd.get('st') || q.st || 'new', cur = byId('questions', id) || q;
+      upsert('questions', { ...cur, text, files: [...files, ...ids], st, at: st === (cur.st || 'new') ? cur.at : st === 'new' ? 0 : Date.now(), day: fd.has('day') ? fd.get('day') : cur.day });
       closeModal(); commit();
     });
+  hydrateImgs($('#modal-root')); C.qLive();
 }
 
 function libModal(id) {
@@ -1044,28 +1355,38 @@ const A = {
     closeModal(); commit();
   },
   newExam() { examModal(null); },
+  sesIO() { sessionIO(); },
   editExam(el) { examModal(el.dataset.id); },
-  setExam(el, e, quiet) { ui.ex = el.dataset.id; ui.pday = null; ui.ppast = false; ui.qf = 'all'; lsSet('planner.exam', ui.ex); if (!quiet) render(); },
+  setExam(el, e, quiet) { ui.ex = el.dataset.id; ui.pday = null; ui.ppast = false; ui.qf = 'all'; lsSet('planner.exam', ui.ex); if (quiet) return;
+    const l = ($('.exsel') || {}).scrollLeft || 0; render(); const b = $('.exsel'); if (!b) return;
+    b.scrollLeft = l; const on = $('.exc.on', b); if (on) on.scrollIntoView({ block: 'nearest', inline: 'nearest' }); },
   delExam(el) {
     const x = byId('exams', el.dataset.id); if (!x) return;
     const qs = qsOf(x.id);
-    if (!confirm(`Удалить экзамен «${examName(x)}»${qs.length ? ' и его вопросы (' + qs.length + ')' : ''}?`)) return;
-    qs.forEach(q => tomb('questions', q.id)); tomb('exams', x.id); closeModal(); commit();
+    if (!confirm(`Удалить экзамен «${examName(x)}»${qs.length ? ' вместе с вопросами и задачами (' + qs.length + ')' : ''}?`)) return;
+    qs.forEach(dropQ); tomb('exams', x.id); closeModal(); commit();
   },
-  newQs(el) { questionsModal(el.dataset.id); },
+  newQs(el) { itemsModal(el.dataset.id, el.dataset.k === 'p' ? 'p' : 'q'); },
   clearQs(el) {
     const qs = qsOf(el.dataset.id);
-    if (!confirm(`Удалить все вопросы (${qs.length}) вместе с отметками?`)) return;
-    qs.forEach(q => tomb('questions', q.id)); closeModal(); commit();
+    if (!confirm(`Удалить все вопросы и задачи (${qs.length}) вместе с отметками и картинками?`)) return;
+    qs.forEach(dropQ); closeModal(); commit();
   },
   editQ(el) { questionModal(el.dataset.id); },
-  delQ(el) { if (!confirm('Удалить этот вопрос?')) return; tomb('questions', el.dataset.id); closeModal(); commit(); },
+  delQ(el) { const q = byId('questions', el.dataset.id); if (!q || !confirm(kindOf(q) === 'p' ? 'Удалить эту задачу?' : 'Удалить этот вопрос?')) return; dropQ(q); closeModal(); commit(); },
   toggleQ(el) {
     const q = byId('questions', el.dataset.id); if (!q) return;
     const on = !qDone(q); upsert('questions', { ...q, st: on ? 'written' : 'new', at: on ? Date.now() : 0 }); commit();
   },
   openDay(el) { ui.pday = ui.pday === el.dataset.d ? null : el.dataset.d; render(); },
   togglePast() { ui.ppast = !ui.ppast; render(); },
+  setQK(el) { ui.qk = el.dataset.v; ui.qf = 'all'; render(); },
+  async viewImg(el) {
+    try {
+      const u = await imgLoad(el.dataset.id, true); if (!u) return toast('Картинка не найдена');
+      $$(`.qimg[data-id="${el.dataset.id}"]:not(.ok)`).forEach(b => setImg(b, u)); lightbox(u); hydrateImgs();
+    } catch (e) { toast(errText(e)); }
+  },
   setQF(el) { ui.qf = el.dataset.v; render(); },
   toggleOff(el) {
     const x = byId('exams', el.dataset.id); if (!x) return;
@@ -1156,11 +1477,16 @@ const C = {
   setTomorrow(el) { S.settings = { ...S.settings, tomorrowAfter: el.value, u: Date.now() }; commit(); },
   qPreview() {
     const t = $('#qText'); if (!t) return;
-    const { list, mixed } = parseQs(t.value, $('input[name=join]').checked), cut = s => s.length > 70 ? s.slice(0, 70) + '…' : s;
+    const { list, mixed } = parseQs(t.value, $('input[name=join]').checked), k = $('#qPrev').dataset.k;
     $('#qJoin').classList.toggle('hidden', !mixed);
-    $('#qPrev').innerHTML = !list.length ? 'Номера в начале строк уберутся сами, порядок сохранится.'
-      : `<b>Получится: ${plQ(list.length)}</b><br>Первый: ${esc(cut(list[0]))}${list.length > 1 ? `<br>Последний: ${esc(cut(list[list.length - 1]))}` : ''}`;
+    $('#qPrev').innerHTML = !list.length ? 'Номера в начале строк уберутся сами, порядок сохранится. ' + esc(TEX_HINT)
+      : `<b>Получится: ${plK(list.length, k)}</b><div class="qcut">Первый пункт: ${tex(list[0])}</div>${list.length > 1 ? `<div class="qcut">Последний: ${tex(list[list.length - 1])}</div>` : ''}`;
   },
+  qLive() {
+    const t = $('#qOneText'), b = $('#qLive'); if (!t || !b) return;
+    const on = hasTex(t.value); b.classList.toggle('hidden', !on); b.innerHTML = on ? tex(cleanText(t.value)) : '';
+  },
+  qHow(el) { const l = el.value === 'list'; $('#qList').classList.toggle('hidden', !l); $('#qOne').classList.toggle('hidden', l); },
   setSession(el) { S.settings = { ...S.settings, session: el.checked, u: Date.now() }; commit(); },
   setStart(el) { S.settings = { ...S.settings, start: el.value, u: Date.now() }; commit(); },
   setFirstWeek(el) { const n = parseInt(el.value, 10); S.settings = { ...S.settings, firstWeek: isNaN(n) ? 1 : n, u: Date.now() }; commit(); },
@@ -1178,6 +1504,7 @@ const C = {
   kindSel(el) { $('#subjArea').classList.toggle('hidden', el.value !== 'study'); $('#colorArea').classList.toggle('hidden', el.value !== 'extra'); },
   libKind(el) { $('#libFile').classList.toggle('hidden', el.value !== 'file'); $('#libLink').classList.toggle('hidden', el.value !== 'link'); },
   pickAtt(el) { draft.pending.push(...el.files); el.value = ''; refreshAtt(); },
+  pickImg(el) { draft.pending.push(...el.files); el.value = ''; refreshAtt(); },
   pickLib(el) { draft.pending.push(...el.files); el.value = ''; refreshAtt(); },
   subjName(el) { const s = subj(el.dataset.id); const n = el.value.trim(); if (s && n) { upsert('subjects', { ...s, name: n }); persist(); meta.dirty = true; saveMeta(); scheduleSync(); } },
   subjColor(el) { const s = subj(el.dataset.id); if (s) { upsert('subjects', { ...s, color: el.value }); persist(); meta.dirty = true; saveMeta(); scheduleSync(); } },
@@ -1202,12 +1529,14 @@ document.addEventListener('change', e => {
 document.addEventListener('input', e => {
   if (e.target.id === 'lq') { ui.lq = e.target.value; $('#lib-list').innerHTML = libList(); }
   if (e.target.id === 'qText') C.qPreview();
+  if (e.target.id === 'qOneText') C.qLive();
 });
 /* Перетаскивание и вставка файлов в поля вложений */
 const dropZone = () => { const z = $('#modal-root .drop'); return z && z.offsetParent !== null ? z : null; };
 function addFiles(files) {
   const list = [...files].filter(f => f && f.size >= 0);
   if (!list.length) return;
+  if (draft.onFiles) return draft.onFiles(list);
   const stamp = () => { const d = new Date(); return `${ymd(d)} ${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`; };
   list.forEach((f, i) => {
     const generic = /^image\.(png|jpe?g|gif|webp)$/i.test(f.name);
@@ -1234,6 +1563,8 @@ document.addEventListener('drop', e => {
 document.addEventListener('paste', e => {
   const fs = e.clipboardData && e.clipboardData.files;
   if (!fs || !fs.length || !dropZone()) return;
+  /* Excel и Word кладут в буфер и текст, и его снимок: в текстовом поле нужен текст */
+  if (/^(TEXTAREA|INPUT)$/.test(e.target.tagName) && e.clipboardData.getData('text/plain').trim()) return;
   e.preventDefault(); addFiles(fs);
 });
 
@@ -1248,7 +1579,7 @@ document.addEventListener('touchend', e => {
   if (Math.abs(dx) > 80 && Math.abs(dy) < 45) { if (ui.tab === 'calendar') { ui.mo += dx < 0 ? 1 : -1; ui.md = null; } else ui.wo += dx < 0 ? 1 : -1; render(); }
 }, { passive: true });
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && $('#modal-root').firstChild) closeModal();
+  if (e.key === 'Escape' && !closeLight() && $('#modal-root').firstChild) closeModal();
   if (e.key === 'Enter' && e.target.id === 'newSubjName') { e.preventDefault(); A.addSubj(); }
   if (e.key === 'Enter' && e.target.classList && e.target.classList.contains('subt')) { e.preventDefault(); if (e.target.value.trim()) A.addSub(); }
 });
